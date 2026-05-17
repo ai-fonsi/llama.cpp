@@ -38,10 +38,28 @@ struct llama_assistant_inputs {
 
     std::vector<float> h_backbone;   // [backbone_hidden * n_tokens]
     std::vector<float> tok_embd_in;  // [backbone_hidden * n_tokens]
-    std::vector<float> K_swa;        // [head_dim_swa * n_head_kv_swa * kv_seq_len]
-    std::vector<float> V_swa;        // ditto
-    std::vector<float> K_full;       // [head_dim_full * n_head_kv_full * kv_seq_len]
-    std::vector<float> V_full;       // ditto
+
+    // K/V staging buffers hold raw bytes in the assistant input tensor's dtype
+    // (currently F16). Only the first `<x>_valid_bytes` are populated; the
+    // assistant's asst_kq_mask blanks the trailing positions in softmax so
+    // they can be left uninitialised between uploads.
+    std::vector<uint8_t> K_swa;
+    std::vector<uint8_t> V_swa;
+    std::vector<uint8_t> K_full;
+    std::vector<uint8_t> V_full;
+    size_t K_swa_valid_bytes  = 0;
+    size_t V_swa_valid_bytes  = 0;
+    size_t K_full_valid_bytes = 0;
+    size_t V_full_valid_bytes = 0;
+
+    // Backbone token-embedding table, supplied once via
+    // llama_assistant_set_backbone_tok_embd(). Required by the fused-chain
+    // graph so each chained step can look up the prior step's argmax
+    // token's embedding in-graph (no GPU<->CPU round-trip between steps).
+    // Stored as raw bytes in F16. Size = backbone_hidden * vocab * 2 bytes.
+    std::vector<uint8_t> backbone_tok_embd;
+    int64_t backbone_tok_embd_vocab = 0;
+    bool    backbone_tok_embd_dirty = false; // set on update; cleared after upload
 
     bool ready = false; // becomes true after llama_set_assistant_inputs() succeeds
 };

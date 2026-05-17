@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-context.h" // for llama_assistant_inputs (full struct, not just fwd decl)
+
 // Gemma 4 Assistant - a small (4-layer, hidden=256) MTP drafter model that
 // pairs with a Gemma 4 text backbone for speculative decoding.
 //
@@ -208,10 +210,15 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     // K/V dimensions: head_dim and n_kv match the backbone. kv_seq_len is the
     // assistant context's n_ctx so the drafter can attend over the backbone's
     // full prompt prefix. The caller fills the first backbone_seq_len positions
-    // with the backbone's K/V (extracted from its KV cache) and leaves the rest
-    // zero; the asst_kq_mask masks the trailing invalid positions to -INFINITY.
+    // with the backbone's K/V (extracted from its KV cache); the trailing
+    // positions can hold whatever - asst_kq_mask masks them to -INFINITY.
+    //
+    // Dtype is F16 to match the backbone's default cache dtype. ggml_mul_mat
+    // accepts mixed F16/F32 (Q stays F32) so the attention math is unchanged.
+    // This lets the host-side speculative loop skip the F16->F32 dequant and
+    // halves bus traffic vs uploading F32 K/V.
     auto make_kv = [&](const char * name, int64_t head_dim, int64_t n_kv) {
-        ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, head_dim, n_kv, kv_seq_len);
+        ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, head_dim, n_kv, kv_seq_len);
         ggml_set_input(t);
         ggml_set_name(t, name);
         return t;
@@ -221,12 +228,31 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     asst_inp->t_K_full = make_kv("asst_kv_K_full", head_dim_full, n_kv_full);
     asst_inp->t_V_full = make_kv("asst_kv_V_full", head_dim_full, n_kv_full);
 
-    ggml_tensor * h_backbone  = asst_inp->t_h_backbone;
-    ggml_tensor * tok_embd_in = asst_inp->t_tok_embd_in;
-    ggml_tensor * K_swa       = asst_inp->t_K_swa;
-    ggml_tensor * V_swa       = asst_inp->t_V_swa;
-    ggml_tensor * K_full      = asst_inp->t_K_full;
-    ggml_tensor * V_full      = asst_inp->t_V_full;
+    // Fused-chain mode: also build a graph input for the backbone's full
+    // tok_embd table so chained drafter steps can compute their tok_embd_in
+    // feedback in-graph (argmax(logits_prev) -> get_rows(backbone_tok_embd)).
+    // Without this, chained steps lose token-level feedback and acceptance
+    // collapses (measured: 60% -> 20% at k=4).
+    //
+    // We build this input at graph-reserve time (before the host has had a
+    // chance to upload via llama_assistant_set_backbone_tok_embd), so use the
+    // assistant model's own vocab size - it must match the backbone's.
+    const int n_chain_ctx = std::max(1, cparams.n_assistant_draft_chain);
+    if (n_chain_ctx > 1) {
+        const int64_t n_vocab_bb = model.tok_embd->ne[1];
+        asst_inp->t_backbone_tok_embd =
+            ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, backbone_hidden, n_vocab_bb);
+        ggml_set_input(asst_inp->t_backbone_tok_embd);
+        ggml_set_name(asst_inp->t_backbone_tok_embd, "asst_backbone_tok_embd");
+    }
+
+    ggml_tensor * h_backbone        = asst_inp->t_h_backbone;
+    ggml_tensor * tok_embd_in       = asst_inp->t_tok_embd_in;
+    ggml_tensor * K_swa             = asst_inp->t_K_swa;
+    ggml_tensor * V_swa             = asst_inp->t_V_swa;
+    ggml_tensor * K_full            = asst_inp->t_K_full;
+    ggml_tensor * V_full            = asst_inp->t_V_full;
+    ggml_tensor * backbone_tok_embd = asst_inp->t_backbone_tok_embd; // may be null
 
     res->add_input(std::move(asst_inp));
 
@@ -241,15 +267,28 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_set_name(inp_pos, "asst_inp_pos");
 
-    // ---- Pre-projection: concat(tok_embd, h) -> hidden ----
-    // ggml_concat along dim 0 produces [2*backbone_hidden, n_tokens].
-    ggml_tensor * concat_in = ggml_concat(ctx0, tok_embd_in, h_backbone, /*dim=*/0);
+    // ---- Drafter forward (one chained step) ----
+    // Refactored into a lambda so the fused-chain path can call it N times,
+    // threading each step's h_pre_norm into the next step's h_in. K/V, mask
+    // and position are constants across the chain (all chained drafts share
+    // the same RoPE position per HF SinglePositionMTP semantics).
+    //
+    // Returns (logits, h_pre_norm). The chained graph stitches h_pre_norm of
+    // step i into h_in of step i+1; tok_embd_in is reused across the chain
+    // since the backbone's tok_embd table isn't reachable from this context.
+    // That's a controlled accuracy compromise: chained steps lose the
+    // per-step token-feedback signal but retain the hidden-state feedback,
+    // and acceptance is measured below.
+    auto drafter_step = [&](ggml_tensor * h_in, ggml_tensor * embd_in)
+                        -> std::tuple<ggml_tensor *, ggml_tensor *, ggml_tensor *> {
+    // Pre-projection: concat(tok_embd, h) -> [2*backbone_hidden, n_tokens]
+    ggml_tensor * concat_in = ggml_concat(ctx0, embd_in, h_in, /*dim=*/0);
     cb(concat_in, "asst_concat_in", -1);
 
     ggml_tensor * x = build_lora_mm(model.assistant_pre_projection, concat_in); // [n_embd, n_tokens]
     cb(x, "asst_pre_proj", -1);
 
-    // ---- 4 transformer layers (KV-shared with backbone) ----
+    // 4 transformer layers (KV-shared with backbone)
     for (int il = 0; il < n_layer; ++il) {
         const bool is_swa = hparams.is_swa(il);
         const int64_t head_dim  = hparams.n_embd_head_k(il);
@@ -340,24 +379,74 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         }
     }
 
-    // Final RMS norm. HF's Gemma4AssistantForCausalLM uses the POST-norm
-    // last_hidden_state both for the lm_head AND as the input to
-    // post_projection (which seeds the next draft step's h_backbone).
-    ggml_tensor * x_normed = build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-    cb(x_normed, "asst_output_norm", -1);
+    // Final RMS norm + post-projection for next-step h_backbone + direct lm_head logits.
+    ggml_tensor * xn = build_norm(x, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(xn, "asst_output_norm", -1);
 
-    // Save the post-norm hidden state projected back to backbone size for the
-    // next draft step (HF: outputs.last_hidden_state = projected_state, where
-    // projected_state = post_projection(last_hidden_state)).
-    ggml_tensor * h_next = build_lora_mm(model.assistant_post_projection, x_normed);
-    cb(h_next, "asst_h_pre_norm", -1);
+    ggml_tensor * h_step = build_lora_mm(model.assistant_post_projection, xn);
+    cb(h_step, "asst_h_pre_norm", -1);
+
+    // Direct lm_head logits. The centroid-gated path (when configured) is
+    // applied only in the n_chain==1 case, below.
+    ggml_tensor * logits_step = build_lora_mm(model.output, xn);
+
+    return { logits_step, h_step, xn };
+    }; // end drafter_step lambda
+
+    // ---- Run drafter_step n_chain times, chaining h_pre_norm forward ----
+    //
+    // For chained steps (i > 0), tok_embd_in is recomputed in-graph as:
+    //   tok_id_i = argmax(logits_{i-1})                       // I32 [1]
+    //   raw_row  = get_rows(backbone_tok_embd, tok_id_i)      // F16 [n_embd, 1]
+    //   embd_i   = cast(raw_row, F32) * sqrt(n_embd)          // matches
+    //                                                          Gemma4TextScaledWordEmbedding
+    // This preserves the HF spec for chained drafts and avoids the GPU<->CPU
+    // sync that a per-step llama_decode would force.
+    const int n_chain = std::max(1, cparams.n_assistant_draft_chain);
+    const float embd_scale = std::sqrt((float) backbone_hidden);
+
+    std::vector<ggml_tensor *> chain_logits;
+    chain_logits.reserve(n_chain);
+
+    ggml_tensor * h_cur     = h_backbone;
+    ggml_tensor * embd_cur  = tok_embd_in;   // step 0: CPU-supplied embedding
+    ggml_tensor * h_next    = nullptr;
+    ggml_tensor * x_normed  = nullptr;       // last step's post-norm (centroid path)
+
+    for (int step = 0; step < n_chain; ++step) {
+        auto [logits_step, h_step, xn_step] = drafter_step(h_cur, embd_cur);
+        chain_logits.push_back(logits_step);
+        h_next   = h_step;
+        x_normed = xn_step;
+        h_cur    = h_step; // chain h
+
+        // Prepare next step's embedding from this step's argmax.
+        if (step + 1 < n_chain) {
+            GGML_ASSERT(backbone_tok_embd != nullptr &&
+                "fused chain requires llama_assistant_set_backbone_tok_embd()");
+            // ggml_argmax wants 2D input; logits_step is [n_vocab, n_tokens=1].
+            ggml_tensor * tok_id_next = ggml_argmax(ctx0, logits_step); // I32 [1]
+            // Gather the row (F16) and cast to F32, then scale.
+            ggml_tensor * raw_row = ggml_get_rows(ctx0, backbone_tok_embd, tok_id_next);
+            ggml_tensor * f32_row = ggml_cast(ctx0, raw_row, GGML_TYPE_F32);
+            embd_cur = ggml_scale(ctx0, f32_row, embd_scale);
+            cb(embd_cur, "asst_chain_embd_next", step);
+        }
+    }
     res->t_h_pre_norm = h_next;
 
-    // Logits: either direct lm_head or centroid-gated top-k filter.
-    // Direct path is always correct; the centroid path is a faster equivalent
-    // that masks all but the top-K * vocab_per_cluster candidates per token.
+    // Logits assembly: for n_chain > 1 we just concatenate the per-step
+    // direct-lm_head logits along the token dim. For n_chain == 1 we may
+    // additionally take the centroid-gated path (a faster equivalent that
+    // masks all but the top-K * vocab_per_cluster candidates per token).
     ggml_tensor * logits;
-    if (model.assistant_centroids && model.assistant_token_ordering &&
+    if (n_chain > 1) {
+        // Concat the n_chain per-step logits [n_vocab, 1] -> [n_vocab, n_chain].
+        logits = chain_logits[0];
+        for (int step = 1; step < n_chain; ++step) {
+            logits = ggml_concat(ctx0, logits, chain_logits[step], /*dim=*/ 1);
+        }
+    } else if (model.assistant_centroids && model.assistant_token_ordering &&
         hparams.num_centroids > 0 && hparams.centroid_intermediate_top_k > 0) {
         // Faithful port of Gemma4AssistantMaskedEmbedder.forward
         const int64_t n_centroids       = (int64_t) hparams.num_centroids;
@@ -417,11 +506,22 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         // dst_set: [1, vocab_size, n_tokens, 1] -> [vocab_size, n_tokens]
         logits = ggml_reshape_2d(ctx0, dst_set, vocab_size, n_tokens);
     } else {
-        logits = build_lora_mm(model.output, x_normed);
+        // n_chain == 1, no centroid path: the lambda already built direct-lm_head logits.
+        logits = chain_logits[0];
     }
     cb(logits, "asst_result_output", -1);
     ggml_set_name(logits, "asst_logits");
     res->t_logits = logits;
+
+    // Compute argmax in-graph so the driver can read n_chain drafted token
+    // ids in one tiny tensor_get (n_chain * 4 bytes) instead of the full
+    // [n_vocab, n_chain] logits matrix. Always exposed - the n_chain==1
+    // case yields a 1-element tensor and the driver's loop handles either.
+    {
+        ggml_tensor * drafted = ggml_argmax(ctx0, logits);
+        ggml_set_name(drafted, "asst_drafted_tokens");
+        ggml_build_forward_expand(gf, drafted);
+    }
 
     ggml_build_forward_expand(gf, logits);
     ggml_build_forward_expand(gf, h_next);

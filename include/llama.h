@@ -387,6 +387,14 @@ extern "C" {
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
         struct llama_sampler_seq_config * samplers;
         size_t                            n_samplers;
+
+        // [EXPERIMENTAL] Gemma 4 Assistant: build a fused drafter graph that
+        // runs N chained drafter forward passes in a single submission. The
+        // (i)-th step reuses the (i-1)-th step's h_pre_norm as its h_backbone
+        // input (in-graph chain). Removes (N-1) per-iter command-buffer
+        // commits + the GPU<->CPU sync between drafter steps.
+        // Set to >1 to enable; defaults to 1 (legacy per-step decode).
+        int32_t n_assistant_draft_chain;
     };
 
     struct llama_model_tensor_override {
@@ -1063,6 +1071,41 @@ extern "C" {
             int64_t n_head_kv_swa,
             int64_t n_head_kv_full,
             int64_t kv_seq_len,
+            int64_t n_tokens);
+
+    // Upload the backbone's tok_embd table into the assistant context so the
+    // fused-chain graph (n_assistant_draft_chain > 1) can perform in-graph
+    // argmax + tok_embd lookup between chained drafter steps. Without this,
+    // chained steps lose token-feedback signal and acceptance degrades.
+    //
+    // Call once after llama_init_from_model on the assistant context. The
+    // buffer should be the backbone's `token_embd.weight` in F16, contiguous,
+    // ggml-layout (n_embd innermost, n_vocab outermost). [EXPERIMENTAL]
+    LLAMA_API int32_t llama_assistant_set_backbone_tok_embd(
+            struct llama_context * ctx,
+            const void * data,
+            size_t       bytes,
+            int64_t      n_vocab);
+
+    // Fast-path companion to llama_set_assistant_inputs: K/V buffers are raw
+    // bytes in the assistant input tensor's native dtype (currently F16) and
+    // only the valid prefix needs to be uploaded. Skips the F32->F16 dequant
+    // the legacy API performs internally, and skips zero-filling the trailing
+    // positions (the assistant's softmax mask blanks them either way).
+    //
+    // Typical use: read the backbone's `backbone_last_K_swa` etc. cache views
+    // straight into a byte buffer via ggml_backend_tensor_get, then hand that
+    // buffer here without any further conversion. Halves bus traffic vs the
+    // legacy F32 API. [EXPERIMENTAL]
+    LLAMA_API int32_t llama_set_assistant_inputs_kv_raw(
+            struct llama_context * ctx,
+            const float * h_backbone,
+            const float * tok_embd_in,
+            const void * K_swa,  size_t K_swa_bytes,
+            const void * V_swa,  size_t V_swa_bytes,
+            const void * K_full, size_t K_full_bytes,
+            const void * V_full, size_t V_full_bytes,
+            int64_t backbone_hidden,
             int64_t n_tokens);
 
     //

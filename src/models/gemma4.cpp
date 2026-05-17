@@ -237,31 +237,6 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
             cb(Kcur, "Kcur_pos", il);
 
-            // DIAG: expose current-step Kcur (post-RoPE) for the LAST KV-owning layer
-            // of each type. Same uniqueness rule as for the cache-view stash above.
-            {
-                bool is_last_kv_of_type = true;
-                for (int jl = il + 1; jl < n_layer && hparams.has_kv(jl); ++jl) {
-                    if (hparams.is_swa(jl) == hparams.is_swa(il)) {
-                        is_last_kv_of_type = false;
-                        break;
-                    }
-                }
-                if (is_last_kv_of_type) {
-                    ggml_tensor * kcur_dup = ggml_cont(ctx0, Kcur);
-                    ggml_tensor * vcur_dup = ggml_cont(ctx0, Vcur);
-                    if (hparams.is_swa(il)) {
-                        ggml_set_name(kcur_dup, "backbone_Kcur_swa");
-                        ggml_set_name(vcur_dup, "backbone_Vcur_swa");
-                    } else {
-                        ggml_set_name(kcur_dup, "backbone_Kcur_full");
-                        ggml_set_name(vcur_dup, "backbone_Vcur_full");
-                    }
-                    ggml_build_forward_expand(gf, kcur_dup);
-                    ggml_build_forward_expand(gf, vcur_dup);
-                }
-            }
-
             cur = build_attn(inp_attn, model.layers[il].wo,
                     nullptr, model.layers[il].wo_s, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                     hparams.f_attention_scale, il);
@@ -270,9 +245,11 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             // type, so a paired drafter (gemma4-assistant) can read them after this
             // decode completes via llama_get_graph_tensor().
             //
-            // CRITICAL: ggml_graph_get_tensor returns the FIRST tensor matching a name,
-            // so we must only assign each name ONCE. We detect "the last KV-owning
-            // layer of this type" by scanning ahead in hparams.
+            // Only on the LAST KV-owning layer of this attention type:
+            // ggml_graph_get_tensor returns the FIRST matching node, so we must
+            // only assign each capture name ONCE. Always emit (any n_tokens)
+            // because the combined step+verify path in gemma4-mtp decodes
+            // k+1 tokens per iter and needs the cache view at the end.
             bool is_last_kv_layer_of_type = true;
             for (int jl = il + 1; jl < n_layer && hparams.has_kv(jl); ++jl) {
                 if (hparams.is_swa(jl) == hparams.is_swa(il)) {

@@ -72,8 +72,9 @@ static bool read_row_f32(ggml_tensor * t, int64_t row, int64_t row_size, std::ve
     }
 }
 
-// Read an entire tensor as F32 (dequantising on the fly). Used for the
-// backbone's last_K_*/last_V_* cache views which are F16 by default.
+// Read an entire tensor as F32 (dequantising on the fly). Used only for the
+// h_pre_norm/h_post_norm tensors which are small (a handful of n_embd floats).
+// Allocates per call - acceptable because these reads are off the hot path.
 static std::vector<float> read_tensor_f32(ggml_tensor * t) {
     const int64_t n = ggml_nelements(t);
     std::vector<float> out(n);
@@ -103,6 +104,57 @@ static std::vector<float> read_tensor_f32(ggml_tensor * t) {
     }
 }
 
+// Read a backbone K/V cache view (shape [head_dim, n_kv, n_valid] in F16/BF16)
+// straight into `dst` as F16 bytes. No dequant, no zero-padding -
+// asst_kq_mask blanks the trailing positions in softmax.
+//
+// If the source is already F16, copies bytes 1:1. If BF16, narrows to F16
+// (Gemma 4 caches are F16 by default but other configs may differ). If F32,
+// down-casts to F16 (slow path - we expect F16 in normal use).
+//
+// Returns the number of valid bytes written into dst.
+static size_t read_kv_raw_f16(ggml_tensor * t, std::vector<uint8_t> & dst) {
+    const int64_t head_dim = t->ne[0];
+    const int64_t n_kv     = t->ne[1];
+    const int64_t n_valid  = t->ne[2];
+    const size_t  n_elem   = (size_t) head_dim * n_kv * n_valid;
+    const size_t  out_bytes = n_elem * sizeof(uint16_t);
+
+    if (t->type == GGML_TYPE_F16) {
+        dst.resize(out_bytes);
+        ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+        return out_bytes;
+    }
+
+    // Non-F16 source: read raw, convert to F16 in dst. Allocates a scratch
+    // sized to the source tensor. Hot path expects F16 so this is rare.
+    std::vector<uint8_t> raw(ggml_nbytes(t));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    dst.resize(out_bytes);
+    uint16_t * out = reinterpret_cast<uint16_t *>(dst.data());
+
+    switch (t->type) {
+        case GGML_TYPE_F32: {
+            const float * src = reinterpret_cast<const float *>(raw.data());
+            for (size_t i = 0; i < n_elem; ++i) out[i] = ggml_fp32_to_fp16(src[i]);
+            return out_bytes;
+        }
+        case GGML_TYPE_BF16: {
+            const uint16_t * src = reinterpret_cast<const uint16_t *>(raw.data());
+            for (size_t i = 0; i < n_elem; ++i) out[i] = ggml_fp32_to_fp16(bf16_to_f32(src[i]));
+            return out_bytes;
+        }
+        default: {
+            const auto * traits = ggml_get_type_traits(t->type);
+            GGML_ASSERT(traits && traits->to_float && "unsupported tensor type for K/V readout");
+            std::vector<float> tmp(n_elem);
+            traits->to_float(raw.data(), tmp.data(), n_elem);
+            for (size_t i = 0; i < n_elem; ++i) out[i] = ggml_fp32_to_fp16(tmp[i]);
+            return out_bytes;
+        }
+    }
+}
+
 static llama_token argmax_logits(const float * logits, int64_t n) {
     int64_t best = 0;
     float   bestv = logits[0];
@@ -112,21 +164,18 @@ static llama_token argmax_logits(const float * logits, int64_t n) {
     return (llama_token) best;
 }
 
-// Pad/copy a [head_dim, n_head_kv, n_valid] cache slab into the assistant's
-// [head_dim, n_head_kv, kv_seq_len] input, leaving positions >= n_valid as 0.
-// The attention mask (asst_kq_mask) blocks softmax from looking at the zeros.
-static void pack_kv_into(std::vector<float> & dst, const std::vector<float> & src,
-                         int64_t head_dim, int64_t n_kv, int64_t n_valid, int64_t kv_seq_len) {
-    dst.assign((size_t) head_dim * n_kv * kv_seq_len, 0.0f);
-    const int64_t to_copy = std::min<int64_t>(n_valid, kv_seq_len);
-    std::memcpy(dst.data(), src.data(), (size_t) head_dim * n_kv * to_copy * sizeof(float));
-}
-
 struct stats_t {
     int total_drafted = 0;
     int total_accepted = 0;
     int total_iters = 0;
     int total_emitted = 0;
+
+    // Per-iteration timing breakdown (microseconds, summed across all iters).
+    int64_t us_step     = 0; // baseline-only: backbone single-token decode
+    int64_t us_combined = 0; // MTP: backbone combined step+verify decode (k+1 tokens/iter)
+    int64_t us_capture  = 0; // GPU->CPU readback of h + K/V cache views
+    int64_t us_upload   = 0; // CPU->GPU upload of assistant inputs (per drafter step)
+    int64_t us_draft    = 0; // assistant decodes (per drafter step)
 };
 
 int main(int argc, char ** argv) {
@@ -208,6 +257,17 @@ int main(int argc, char ** argv) {
     if (!no_mtp) {
         cparams.n_batch  = 1;
         cparams.n_ubatch = 1;
+        // EXPERIMENT (kept disabled by default): set this to n_draft to fuse
+        // all chained drafter forwards into one Metal submission. The
+        // assistant graph supports it (see gemma4_assistant.cpp drafter_step
+        // lambda + backbone_tok_embd input), and acceptance is preserved
+        // via in-graph argmax + get_rows(backbone_tok_embd). However on
+        // M2 Max the in-graph get_rows over the 262K-vocab embedding table
+        // costs ~14 ms per chained step - more than the ~2.3 ms launch
+        // latency we save by collapsing k decodes into one. Net regression
+        // (~35% slowdown at k=4). Re-enable when there's a faster
+        // argmax+gather path or a smaller embedding representation.
+        cparams.n_assistant_draft_chain = 1;
         ctx_dr = llama_init_from_model(model_dr, cparams);
         if (!ctx_dr) { fprintf(stderr, "ctx_dr init failed\n"); return 1; }
     }
@@ -226,6 +286,48 @@ int main(int argc, char ** argv) {
 
     ggml_tensor * bb_tok_embd = llama_model_get_tensor(model_bb, "token_embd.weight");
     if (!bb_tok_embd) { fprintf(stderr, "backbone has no token_embd.weight\n"); return 1; }
+
+    // When fused-chain drafting is enabled (cparams.n_assistant_draft_chain > 1
+    // at context creation), upload the backbone's token embedding table to
+    // the assistant context so the chained graph can compute per-step
+    // tok_embd_in feedback in-graph. Done once after context creation.
+    // Currently disabled (see ctx_dr init above) - upload would waste 1.34GB
+    // of unified memory.
+    if (ctx_dr != nullptr && cparams.n_assistant_draft_chain > 1) {
+        const int64_t n_vocab_bb = bb_tok_embd->ne[1];
+        const size_t  n_elem     = (size_t) n_embd_bb * n_vocab_bb;
+        std::vector<float> tmp_f32(n_elem);
+        if (bb_tok_embd->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(bb_tok_embd, tmp_f32.data(), 0, n_elem * sizeof(float));
+        } else if (bb_tok_embd->type == GGML_TYPE_F16) {
+            std::vector<uint16_t> tmp_f16(n_elem);
+            ggml_backend_tensor_get(bb_tok_embd, tmp_f16.data(), 0, n_elem * sizeof(uint16_t));
+            for (size_t i = 0; i < n_elem; ++i) tmp_f32[i] = ggml_fp16_to_fp32(tmp_f16[i]);
+        } else {
+            const auto * traits = ggml_get_type_traits(bb_tok_embd->type);
+            GGML_ASSERT(traits && traits->to_float &&
+                "backbone tok_embd type has no to_float dequantiser");
+            std::vector<uint8_t> raw(ggml_nbytes(bb_tok_embd));
+            ggml_backend_tensor_get(bb_tok_embd, raw.data(), 0, raw.size());
+            // Dequant row-by-row (some quant types require per-row alignment).
+            for (int64_t row = 0; row < n_vocab_bb; ++row) {
+                const size_t row_bytes = ggml_row_size(bb_tok_embd->type, n_embd_bb);
+                traits->to_float(raw.data() + row * row_bytes,
+                                 tmp_f32.data() + row * n_embd_bb, n_embd_bb);
+            }
+        }
+        // Re-encode to F16 (matches the assistant's t_backbone_tok_embd dtype).
+        std::vector<uint16_t> tok_embd_f16(n_elem);
+        for (size_t i = 0; i < n_elem; ++i) tok_embd_f16[i] = ggml_fp32_to_fp16(tmp_f32[i]);
+        const size_t bytes = n_elem * sizeof(uint16_t);
+        int rc = llama_assistant_set_backbone_tok_embd(ctx_dr, tok_embd_f16.data(), bytes, n_vocab_bb);
+        if (rc != 0) {
+            fprintf(stderr, "llama_assistant_set_backbone_tok_embd failed: %d\n", rc);
+            return 1;
+        }
+        fprintf(stderr, "[mtp] uploaded backbone tok_embd table (%.1f MB F16) for fused-chain feedback\n",
+                bytes / (1024.0 * 1024.0));
+    }
 
     // First confirmed token comes from sampling backbone's logits at the
     // last prompt position. This is the seed for the drafting loop.
@@ -308,283 +410,243 @@ int main(int argc, char ** argv) {
     if (!dr_K_swa_t || !dr_K_full_t || !dr_kq_mask) {
         fprintf(stderr, "assistant did not expose all integration tensors\n"); return 1;
     }
-    const int64_t head_dim_swa   = dr_K_swa_t->ne[0];
-    const int64_t n_kv_swa       = dr_K_swa_t->ne[1];
-    const int64_t head_dim_full  = dr_K_full_t->ne[0];
-    const int64_t n_kv_full      = dr_K_full_t->ne[1];
-    const int64_t kv_seq_len     = dr_K_swa_t->ne[2];
+    const int64_t kv_seq_len = dr_K_swa_t->ne[2];
     GGML_ASSERT(kv_seq_len == dr_K_full_t->ne[2]);
 
-    (void) head_dim_swa; (void) head_dim_full; // captured indirectly via dims above
+    // Persistent F16-byte staging for K/V cache views. Sized once to the
+    // largest K/V tensor and reused thereafter. Holds the valid prefix only;
+    // asst_kq_mask blanks the trailing positions in softmax.
+    std::vector<uint8_t> bufK_swa, bufV_swa, bufK_full, bufV_full;
+    std::vector<float>   h_seed(n_embd_bb), tok_embd_row(n_embd_bb);
 
-    // Persistent buffers reused across draft iterations.
-    std::vector<float> bufK_swa, bufV_swa, bufK_full, bufV_full;
-    std::vector<float> h_seed(n_embd_bb), tok_embd_row(n_embd_bb);
+    // Named backbone tensors are stable for the lifetime of the context's
+    // graph reuse - look them up once after the warmup decode rather than
+    // walking the graph node list every iteration.
+    ggml_tensor * bb_h_post_norm = nullptr;
+    ggml_tensor * bb_K_swa = nullptr, * bb_V_swa = nullptr;
+    ggml_tensor * bb_K_full = nullptr, * bb_V_full = nullptr;
 
-    // ---- Main speculative loop ----
+    // ---- Main speculative loop (combined step+verify + Option B drafter warmup) ----
+    //
+    // Each iter combines what used to be two backbone decodes (single-token
+    // "step" + multi-token "verify") into ONE combined batch:
+    //     [last_id_pending, drafts_prev[0..D-1]] at positions [p, p+1, ..., p+D]
+    // The previous iter's bonus becomes this iter's leading "step" token,
+    // eliminating one Metal command-buffer submission per iter (~18-35 ms
+    // depending on backbone quant).
+    //
+    // The drafter still wants h_seed at the position of bonus (last decoded
+    // token from the drafter's perspective), but bonus isn't in the cache
+    // yet - it'll be decoded as the leading token of the *next* combined
+    // batch. To bridge this, run a "warmup" drafter step at the last
+    // accepted position (h is real, from row n_accept of combined's
+    // h_post_norm output); the warmup's prediction is discarded (it's for
+    // bonus's position - we already have bonus), but its h_pre_norm output
+    // is the drafter's estimate of h at bonus's position, which seeds the
+    // k real drafter steps. Cost: +1 drafter call per iter (~2.4 ms).
+    //
+    // Lossless verification works exactly as before: drafts[i] vs
+    // argmax(logits[i]) for i in 0..D-1, bonus = argmax(logits[n_accept]).
+    // The "step's logits[0]" / "verify's logits[i]" split in the previous
+    // implementation is gone - it's all one logits buffer now.
+
+    std::vector<llama_token> drafts_pending; // empty on bootstrap iter
+    llama_token last_id_pending = last_id;
+    const float embd_scale = std::sqrt((float) n_embd_bb);
+
     double mtp_t0 = ggml_time_us() / 1e6;
-    while (stats.total_emitted < n_predict && !is_eog(last_id)) {
-        // (1) Decode the just-sampled token on the backbone to advance state to
-        //     position pos_bb. After this decode, pos_bb -> pos_bb + 1.
-        {
-            llama_batch step = llama_batch_init(1, 0, 1);
-            step.token[0]    = last_id;
-            step.pos[0]      = pos_bb;
-            step.n_seq_id[0] = 1;
-            step.seq_id[0][0]= 0;
-            step.logits[0]   = 1;
-            step.n_tokens    = 1;
-            if (llama_decode(ctx_bb, step) != 0) {
-                fprintf(stderr, "backbone step decode failed at pos %d\n", (int) pos_bb);
-                llama_batch_free(step);
-                return 1;
-            }
-            llama_batch_free(step);
+    while (stats.total_emitted < n_predict && !is_eog(last_id_pending)) {
+        // (1) Combined step+verify decode
+        const int D = (int) drafts_pending.size();
+        const int M = 1 + D;
+
+        const int64_t t_co_0 = ggml_time_us();
+        llama_batch cbatch = llama_batch_init(M, 0, 1);
+        cbatch.n_tokens = M;
+        cbatch.token[0]    = last_id_pending;
+        cbatch.pos[0]      = pos_bb;
+        cbatch.n_seq_id[0] = 1;
+        cbatch.seq_id[0][0]= 0;
+        cbatch.logits[0]   = 1;
+        for (int i = 0; i < D; ++i) {
+            cbatch.token[1 + i]    = drafts_pending[i];
+            cbatch.pos[1 + i]      = pos_bb + 1 + i;
+            cbatch.n_seq_id[1 + i] = 1;
+            cbatch.seq_id[1 + i][0]= 0;
+            cbatch.logits[1 + i]   = 1;
         }
-        pos_bb++;
-        stats.total_emitted++;
-        stats.total_iters++;
-
-        if (stats.total_emitted >= n_predict || is_eog(last_id)) break;
-
-        // (2) Capture backbone state for drafting. The assistant's HF reference
-        //     reads `last_hidden_state` (post-norm output of the backbone), so
-        //     we use backbone_h_post_norm here rather than the pre-norm slot.
-        ggml_tensor * bb_h_post_norm = llama_get_graph_tensor(ctx_bb, "backbone_h_post_norm");
-        ggml_tensor * bb_K_swa       = llama_get_graph_tensor(ctx_bb, "backbone_last_K_swa");
-        ggml_tensor * bb_V_swa       = llama_get_graph_tensor(ctx_bb, "backbone_last_V_swa");
-        ggml_tensor * bb_K_full      = llama_get_graph_tensor(ctx_bb, "backbone_last_K_full");
-        ggml_tensor * bb_V_full      = llama_get_graph_tensor(ctx_bb, "backbone_last_V_full");
-        if (!bb_h_post_norm || !bb_K_swa || !bb_V_swa || !bb_K_full || !bb_V_full) {
-            fprintf(stderr, "backbone did not expose integration tensors\n"); return 1;
+        if (llama_decode(ctx_bb, cbatch) != 0) {
+            fprintf(stderr, "backbone combined decode failed (M=%d, pos=%d)\n", M, (int) pos_bb);
+            llama_batch_free(cbatch);
+            return 1;
         }
         llama_synchronize(ctx_bb);
+        stats.us_combined += ggml_time_us() - t_co_0;
+        llama_batch_free(cbatch);
+        stats.total_iters++;
 
-        // bb_h_post_norm is [n_embd, n_outputs]. For this single-token decode
-        // n_outputs == 1 so the buffer is exactly n_embd floats.
+        // (2) Acceptance: drafts[i] vs backbone's prediction at row i.
+        int n_accept = 0;
+        for (int i = 0; i < D; ++i) {
+            llama_token pred_i = argmax_logits(llama_get_logits_ith(ctx_bb, i), n_vocab);
+            if (drafts_pending[i] == pred_i) {
+                n_accept = i + 1;
+            } else {
+                break;
+            }
+        }
+        // Bonus = backbone's prediction at row n_accept (pred for pos_bb+n_accept+1).
+        llama_token bonus = argmax_logits(llama_get_logits_ith(ctx_bb, n_accept), n_vocab);
+
+        // (3) Emit: last_id_pending (already printed previously, just counted)
+        //     + accepted drafts + bonus.
+        stats.total_emitted++;
+        bool stop = false;
+        for (int j = 0; j < n_accept && stats.total_emitted < n_predict; ++j) {
+            print_tok(drafts_pending[j]);
+            stats.total_emitted++;
+            stats.total_accepted++;
+            if (is_eog(drafts_pending[j])) { stop = true; break; }
+        }
+        if (!stop && stats.total_emitted < n_predict) {
+            print_tok(bonus);
+            stats.total_emitted++;
+        }
+        if (stop || stats.total_emitted >= n_predict || is_eog(bonus)) break;
+
+        // (4) Trim cache to drop rejected drafts. Combined wrote positions
+        //     [pos_bb..pos_bb+D]; we keep up to pos_bb+n_accept. The next
+        //     iter's combined decode will write bonus at pos_bb+n_accept+1.
+        const llama_pos keep_until = pos_bb + n_accept;
+        if (n_accept < D) {
+            llama_memory_seq_rm(mem_bb, /*seq=*/ 0, /*p0=*/ keep_until + 1, /*p1=*/ -1);
+        }
+
+        // (5) Capture backbone state for drafter
+        if (!bb_h_post_norm) {
+            bb_h_post_norm = llama_get_graph_tensor(ctx_bb, "backbone_h_post_norm");
+            bb_K_swa       = llama_get_graph_tensor(ctx_bb, "backbone_last_K_swa");
+            bb_V_swa       = llama_get_graph_tensor(ctx_bb, "backbone_last_V_swa");
+            bb_K_full      = llama_get_graph_tensor(ctx_bb, "backbone_last_K_full");
+            bb_V_full      = llama_get_graph_tensor(ctx_bb, "backbone_last_V_full");
+            if (!bb_h_post_norm || !bb_K_swa || !bb_V_swa || !bb_K_full || !bb_V_full) {
+                fprintf(stderr, "backbone did not expose integration tensors\n"); return 1;
+            }
+        }
+
+        const int64_t t_cap_0 = ggml_time_us();
+        // bb_h_post_norm: [n_embd, M]. Row n_accept = state at pos_bb+n_accept
+        // (= position of last accepted token). This is the real h source the
+        // drafter warmup will turn into an estimate of h@bonus_pos.
         {
             std::vector<float> h_all = read_tensor_f32(bb_h_post_norm);
-            const int64_t rows = bb_h_post_norm->ne[0];
-            h_seed.assign(h_all.end() - rows, h_all.end());
+            const int64_t n_embd_t = bb_h_post_norm->ne[0];
+            h_seed.assign(h_all.begin() + (size_t) n_accept * n_embd_t,
+                          h_all.begin() + (size_t)(n_accept + 1) * n_embd_t);
         }
 
-        const int64_t valid_kv = pos_bb; // tokens 0..pos_bb-1 are cached
+        const size_t K_swa_bytes  = read_kv_raw_f16(bb_K_swa,  bufK_swa );
+        const size_t V_swa_bytes  = read_kv_raw_f16(bb_V_swa,  bufV_swa );
+        const size_t K_full_bytes = read_kv_raw_f16(bb_K_full, bufK_full);
+        const size_t V_full_bytes = read_kv_raw_f16(bb_V_full, bufV_full);
+        stats.us_capture += ggml_time_us() - t_cap_0;
 
+        // valid_kv: cache holds positions 0..pos_bb+n_accept (post-trim).
+        // The captured K/V buffers may carry pos_bb+n_accept+1..pos_bb+D
+        // (the rejected drafts' K/V we just trimmed in the backbone); the
+        // drafter mask blanks those out at indices >= valid_kv.
+        const int64_t valid_kv = pos_bb + n_accept + 1;
+
+        // Mask is constant across the warmup + k real drafter steps.
         {
-            std::vector<float> raw = read_tensor_f32(bb_K_swa);
-            pack_kv_into(bufK_swa, raw, bb_K_swa->ne[0], bb_K_swa->ne[1], bb_K_swa->ne[2], kv_seq_len);
-        }
-        {
-            std::vector<float> raw = read_tensor_f32(bb_V_swa);
-            pack_kv_into(bufV_swa, raw, bb_V_swa->ne[0], bb_V_swa->ne[1], bb_V_swa->ne[2], kv_seq_len);
-        }
-        {
-            std::vector<float> raw = read_tensor_f32(bb_K_full);
-            pack_kv_into(bufK_full, raw, bb_K_full->ne[0], bb_K_full->ne[1], bb_K_full->ne[2], kv_seq_len);
-        }
-        {
-            std::vector<float> raw = read_tensor_f32(bb_V_full);
-            pack_kv_into(bufV_full, raw, bb_V_full->ne[0], bb_V_full->ne[1], bb_V_full->ne[2], kv_seq_len);
+            std::vector<float> mask(kv_seq_len, 0.0f);
+            for (int64_t k = valid_kv; k < kv_seq_len; ++k) mask[k] = -INFINITY;
+            ggml_backend_tensor_set(dr_kq_mask, mask.data(), 0, mask.size() * sizeof(float));
         }
 
-        // (3) Draft n_draft tokens with the assistant.
-        std::vector<llama_token> drafts;
-        llama_token prev_id = last_id;
+        // HF SinglePositionMTP semantics: all chained drafter calls share one
+        // RoPE input position (the anchor). Anchor = last accepted token's
+        // position. The warmup's prediction is for anchor+1 = bonus's position;
+        // each subsequent real step's prediction is one further from anchor.
+        const llama_pos drafter_anchor_pos = pos_bb + n_accept;
+        const llama_token last_accepted = (n_accept == 0) ? last_id_pending
+                                                          : drafts_pending[n_accept - 1];
 
-        // DIAG: on iter 1, dump the captured K/V/h to /tmp so we can replay
-        // them through llama-gemma4-mtp-diag and compare to HF.
-        if (stats.total_iters == 1) {
-            auto dump = [](const char * path, const std::vector<float> & v) {
-                FILE * f = std::fopen(path, "wb");
-                if (f) { std::fwrite(v.data(), sizeof(float), v.size(), f); std::fclose(f); }
-            };
-            // Slice K/V to the valid prefix only (so diag can pack with SEQ=valid_kv).
-            const size_t s_swa  = (size_t)(bb_K_swa->ne[0] * bb_K_swa->ne[1] * valid_kv);
-            const size_t s_full = (size_t)(bb_K_full->ne[0] * bb_K_full->ne[1] * valid_kv);
-            dump("/tmp/gemma4_real_h_seed.bin",   h_seed);
-            dump("/tmp/gemma4_real_K_swa.bin",   std::vector<float>(bufK_swa.begin(),  bufK_swa.begin()  + s_swa));
-            dump("/tmp/gemma4_real_V_swa.bin",   std::vector<float>(bufV_swa.begin(),  bufV_swa.begin()  + s_swa));
-            dump("/tmp/gemma4_real_K_full.bin",  std::vector<float>(bufK_full.begin(), bufK_full.begin() + s_full));
-            dump("/tmp/gemma4_real_V_full.bin",  std::vector<float>(bufV_full.begin(), bufV_full.begin() + s_full));
-            fprintf(stderr, "[diag] dumped real backbone state to /tmp/gemma4_real_*.bin (valid_kv=%lld)\n",
-                    (long long) valid_kv);
-
-            // Also dump the current-step Kcur/Vcur (post-RoPE, pre-cache-write) so
-            // we can isolate "K computation" from "K-cache read" correctness.
-            ggml_tensor * bb_Kcur_swa  = llama_get_graph_tensor(ctx_bb, "backbone_Kcur_swa");
-            ggml_tensor * bb_Kcur_full = llama_get_graph_tensor(ctx_bb, "backbone_Kcur_full");
-            ggml_tensor * bb_Vcur_swa  = llama_get_graph_tensor(ctx_bb, "backbone_Vcur_swa");
-            ggml_tensor * bb_Vcur_full = llama_get_graph_tensor(ctx_bb, "backbone_Vcur_full");
-            if (bb_Kcur_swa)  dump("/tmp/gemma4_real_Kcur_swa.bin",  read_tensor_f32(bb_Kcur_swa));
-            if (bb_Kcur_full) dump("/tmp/gemma4_real_Kcur_full.bin", read_tensor_f32(bb_Kcur_full));
-            if (bb_Vcur_swa)  dump("/tmp/gemma4_real_Vcur_swa.bin",  read_tensor_f32(bb_Vcur_swa));
-            if (bb_Vcur_full) dump("/tmp/gemma4_real_Vcur_full.bin", read_tensor_f32(bb_Vcur_full));
-            fprintf(stderr, "[diag] dumped Kcur/Vcur sizes: Kcur_swa=%lld Kcur_full=%lld\n",
-                bb_Kcur_swa ? (long long)ggml_nelements(bb_Kcur_swa) : -1,
-                bb_Kcur_full ? (long long)ggml_nelements(bb_Kcur_full) : -1);
-        }
-
-        for (int step_i = 0; step_i < n_draft && (stats.total_emitted + (int) drafts.size()) < n_predict; ++step_i) {
-            // The drafter reuses the same RoPE position for every step (HF
-            // semantics), so we have to wipe the assistant's toy memory between
-            // steps - otherwise the batch validator rejects "going backwards"
-            // when step_i > 0 lands on the same position as step_i - 1.
+        auto run_drafter_step = [&](llama_token tok_in, std::vector<float> & h_inout) -> llama_token {
             llama_memory_seq_rm(mem_dr, 0, -1, -1);
 
-            // DIAG: also dump tok_embd_in for step 0.
-            if (stats.total_iters == 1 && step_i == 0) {
-                std::vector<float> embd_for_dump;
-                if (read_row_f32(bb_tok_embd, prev_id, n_embd_bb, embd_for_dump)) {
-                    FILE * f = std::fopen("/tmp/gemma4_real_tok_embd.bin", "wb");
-                    if (f) { std::fwrite(embd_for_dump.data(), sizeof(float), embd_for_dump.size(), f); std::fclose(f); }
-                    fprintf(stderr, "[diag] dumped tok_embd_in (token=%d)\n", prev_id);
-                }
-            }
-
             std::vector<float> embd_row;
-            if (!read_row_f32(bb_tok_embd, prev_id, n_embd_bb, embd_row)) {
-                fprintf(stderr, "could not read tok_embd row %d\n", prev_id);
-                return 1;
+            if (!read_row_f32(bb_tok_embd, tok_in, n_embd_bb, embd_row)) {
+                fprintf(stderr, "could not read tok_embd row %d\n", tok_in);
+                return -1;
             }
-            // Gemma scales raw embeddings by sqrt(hidden_size) before the first
-            // transformer layer; HF's assistant gets that *scaled* embedding via
-            // bb.get_input_embeddings(). GGUF stores the raw row, so apply the
-            // same multiplier here.
-            {
-                const float embd_scale = std::sqrt((float) n_embd_bb);
-                for (float & x : embd_row) x *= embd_scale;
-            }
+            for (float & x : embd_row) x *= embd_scale;
 
-            // Build the attention mask once (per draft step) so positions >= valid_kv
-            // contribute -INF to the softmax. asst_kq_mask is [kv_seq_len, 1].
-            {
-                std::vector<float> mask(kv_seq_len, 0.0f);
-                for (int64_t k = valid_kv; k < kv_seq_len; ++k) mask[k] = -INFINITY;
-                ggml_backend_tensor_set(dr_kq_mask, mask.data(), 0, mask.size() * sizeof(float));
-            }
-
-            int rc = llama_set_assistant_inputs(ctx_dr,
-                h_seed.data(), embd_row.data(),
-                bufK_swa.data(),  (int64_t) bufK_swa.size(),
-                bufV_swa.data(),  (int64_t) bufV_swa.size(),
-                bufK_full.data(), (int64_t) bufK_full.size(),
-                bufV_full.data(), (int64_t) bufV_full.size(),
-                n_embd_bb, head_dim_swa, head_dim_full,
-                n_kv_swa, n_kv_full, kv_seq_len, /*n_tokens=*/ 1);
+            const int64_t t_up_0 = ggml_time_us();
+            int rc = llama_set_assistant_inputs_kv_raw(ctx_dr,
+                h_inout.data(), embd_row.data(),
+                bufK_swa.data(),  K_swa_bytes,
+                bufV_swa.data(),  V_swa_bytes,
+                bufK_full.data(), K_full_bytes,
+                bufV_full.data(), V_full_bytes,
+                n_embd_bb, /*n_tokens=*/ 1);
             if (rc != 0) {
-                fprintf(stderr, "llama_set_assistant_inputs failed: %d\n", rc);
-                return 1;
+                fprintf(stderr, "llama_set_assistant_inputs_kv_raw failed: %d\n", rc);
+                return -1;
             }
+            stats.us_upload += ggml_time_us() - t_up_0;
 
-            // HF SinglePositionMultiTokenCandidateGenerator (line 1370 of
-            // transformers/generation/candidate_generator.py) sets
-            //   position_ids = [[input_ids.shape[1] - 1]]
-            // and reuses the SAME position for every draft step. The draft loop
-            // does not advance the RoPE position - each step uses the position
-            // of the last validated token. (Because the drafter has no K/V of
-            // its own, every step is conceptually predicting "what comes next
-            // given the same encoder state".)
+            const int64_t t_dr_0 = ggml_time_us();
             llama_batch dstep = llama_batch_init(1, 0, 1);
-            dstep.token[0]    = prev_id; // unused by the graph but keeps the batch valid
-            dstep.pos[0]      = (llama_pos)(pos_bb - 1);
+            dstep.token[0]    = tok_in;
+            dstep.pos[0]      = drafter_anchor_pos;
             dstep.n_seq_id[0] = 1;
             dstep.seq_id[0][0]= 0;
             dstep.logits[0]   = 1;
             dstep.n_tokens    = 1;
             if (llama_decode(ctx_dr, dstep) != 0) {
-                fprintf(stderr, "assistant decode failed at draft step %d\n", step_i);
+                fprintf(stderr, "assistant decode failed\n");
                 llama_batch_free(dstep);
-                break;
+                return -1;
             }
+            llama_synchronize(ctx_dr);
+            stats.us_draft += ggml_time_us() - t_dr_0;
             llama_batch_free(dstep);
 
-            llama_token d = argmax_logits(llama_get_logits_ith(ctx_dr, 0), n_vocab);
-            drafts.push_back(d);
-            stats.total_drafted++;
-
-            if (is_eog(d)) break;
-
-            // Seed the next draft step with the assistant's own post-projected h.
+            // Drafter's h_pre_norm output -> seed for the next call.
             ggml_tensor * dr_h_pre_norm = llama_get_graph_tensor(ctx_dr, "asst_h_pre_norm");
-            if (dr_h_pre_norm != nullptr && (int64_t) h_seed.size() == ggml_nelements(dr_h_pre_norm)) {
-                ggml_backend_tensor_get(dr_h_pre_norm, h_seed.data(), 0, h_seed.size() * sizeof(float));
+            if (dr_h_pre_norm != nullptr && (int64_t) h_inout.size() == ggml_nelements(dr_h_pre_norm)) {
+                ggml_backend_tensor_get(dr_h_pre_norm, h_inout.data(), 0, h_inout.size() * sizeof(float));
             }
+
+            return argmax_logits(llama_get_logits_ith(ctx_dr, 0), n_vocab);
+        };
+
+        // (6) Warmup drafter step: bridges h from last-accepted to bonus
+        //     position. We discard its prediction (we already have bonus
+        //     from the backbone); we keep its h_pre_norm output as the
+        //     seed for the real drafter steps.
+        (void) run_drafter_step(last_accepted, h_seed);
+
+        // (7) Real drafter steps: produce drafts for next iter
+        std::vector<llama_token> drafts_next;
+        llama_token prev_id = bonus;
+        for (int step_i = 0;
+             step_i < n_draft &&
+             (stats.total_emitted + (int) drafts_next.size() + 1) < n_predict;
+             ++step_i) {
+            llama_token d = run_drafter_step(prev_id, h_seed);
+            if (d < 0) break;
+            drafts_next.push_back(d);
+            stats.total_drafted++;
+            if (is_eog(d)) break;
             prev_id = d;
         }
 
-        if (drafts.empty()) {
-            // Couldn't draft anything. Fall through and re-sample the next
-            // backbone-only token from the seed decode we just did.
-            last_id = argmax_logits(llama_get_logits_ith(ctx_bb, 0), n_vocab);
-            print_tok(last_id);
-            stats.total_emitted++;
-            continue;
-        }
-
-        // Snapshot backbone's "would-have-been-next" prediction BEFORE the
-        // verify decode overwrites the logits buffer. This is what drafts[0]
-        // must match for lossless acceptance.
-        llama_token expected = argmax_logits(llama_get_logits_ith(ctx_bb, 0), n_vocab);
-
-        // (4) Verify with the backbone in a single batch decode at positions
-        //     pos_bb .. pos_bb + drafts.size() - 1.
-        const int D = (int) drafts.size();
-        llama_batch vbatch = llama_batch_init(D, 0, 1);
-        vbatch.n_tokens = D;
-        for (int i = 0; i < D; ++i) {
-            vbatch.token[i]    = drafts[i];
-            vbatch.pos[i]      = pos_bb + i;
-            vbatch.n_seq_id[i] = 1;
-            vbatch.seq_id[i][0]= 0;
-            vbatch.logits[i]   = 1;
-        }
-        if (llama_decode(ctx_bb, vbatch) != 0) {
-            fprintf(stderr, "backbone verify decode failed (D=%d, pos=%d)\n", D, (int) pos_bb);
-            llama_batch_free(vbatch);
-            return 1;
-        }
-        llama_batch_free(vbatch);
-
-        // (5) Greedy losslessness rule: accept drafts[i] iff it equals the
-        //     backbone's argmax at the previous position. The first draft is
-        //     checked against `expected` (captured above); subsequent ones
-        //     against the verify-batch logits.
-        int n_accept = 0;
-        for (int i = 0; i < D; ++i) {
-            if (drafts[i] == expected) {
-                n_accept = i + 1;
-                if (i + 1 < D) {
-                    expected = argmax_logits(llama_get_logits_ith(ctx_bb, i), n_vocab);
-                }
-            } else {
-                break;
-            }
-        }
-        // If everything matched, the replacement is the bonus from logits[D-1].
-        if (n_accept == D) {
-            expected = argmax_logits(llama_get_logits_ith(ctx_bb, D - 1), n_vocab);
-        }
-
-        for (int j = 0; j < n_accept; ++j) {
-            print_tok(drafts[j]);
-            stats.total_emitted++;
-            stats.total_accepted++;
-            if (stats.total_emitted >= n_predict) break;
-        }
-        if (stats.total_emitted < n_predict) {
-            print_tok(expected);
-            stats.total_emitted++;
-        }
-        last_id = expected;
-
-        // (6) Trim cache. Backbone cache now spans pos_bb + D tokens (we wrote
-        //     all D drafts). Keep just the accepted prefix; the next iteration
-        //     will decode `last_id` at position pos_bb + n_accept.
-        const llama_pos keep_until = pos_bb + n_accept;
-        if (keep_until < pos_bb + D) {
-            llama_memory_seq_rm(mem_bb, /*seq=*/ 0, /*p0=*/ keep_until, /*p1=*/ -1);
-        }
-        pos_bb = keep_until;
+        // (8) Advance for next iter
+        last_id_pending = bonus;
+        drafts_pending  = std::move(drafts_next);
+        pos_bb          = pos_bb + n_accept + 1;
     }
 
     fputc('\n', stdout);
@@ -602,6 +664,18 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "emitted tokens: %d\n", stats.total_emitted);
     fprintf(stderr, "wall seconds  : %.3f\n", mtp_t1 - mtp_t0);
     fprintf(stderr, "tokens/sec    : %.2f\n", stats.total_emitted / (mtp_t1 - mtp_t0));
+    fprintf(stderr, "  combined(bb): %7.2f ms total  (%.3f ms/iter)\n",
+            stats.us_combined / 1000.0, stats.us_combined / 1000.0 / std::max(1, stats.total_iters));
+    fprintf(stderr, "  capture     : %7.2f ms total  (%.3f ms/iter)\n",
+            stats.us_capture  / 1000.0, stats.us_capture  / 1000.0 / std::max(1, stats.total_iters));
+    fprintf(stderr, "  upload      : %7.2f ms total  (%.3f ms/draft)\n",
+            stats.us_upload   / 1000.0, stats.us_upload   / 1000.0 / std::max(1, stats.total_drafted));
+    // Drafter total = warmup + k real steps per iter. Per-iter avg includes
+    // the warmup; per-call avg ignores that distinction (uniform cost).
+    fprintf(stderr, "  draft (dr)  : %7.2f ms total  (%.3f ms/iter, %.3f ms/call)\n",
+            stats.us_draft / 1000.0,
+            stats.us_draft / 1000.0 / std::max(1, stats.total_iters),
+            stats.us_draft / 1000.0 / std::max(1, stats.total_drafted + stats.total_iters));
 
     llama_free(ctx_dr);
     llama_free(ctx_bb);

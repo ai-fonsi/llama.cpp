@@ -138,12 +138,16 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    ggml_tensor * t_h_backbone  = nullptr;
-    ggml_tensor * t_tok_embd_in = nullptr;
-    ggml_tensor * t_K_swa       = nullptr;
-    ggml_tensor * t_V_swa       = nullptr;
-    ggml_tensor * t_K_full      = nullptr;
-    ggml_tensor * t_V_full      = nullptr;
+    ggml_tensor * t_h_backbone        = nullptr;
+    ggml_tensor * t_tok_embd_in       = nullptr;
+    ggml_tensor * t_K_swa             = nullptr;
+    ggml_tensor * t_V_swa             = nullptr;
+    ggml_tensor * t_K_full            = nullptr;
+    ggml_tensor * t_V_full            = nullptr;
+    // Optional: only built when n_assistant_draft_chain > 1. Holds the
+    // backbone's full tok_embd table so chained drafter steps can look up
+    // the prior step's argmax token's embedding in-graph.
+    ggml_tensor * t_backbone_tok_embd = nullptr;
 
 private:
     const llama_assistant_inputs * state;

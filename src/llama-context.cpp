@@ -184,6 +184,8 @@ llama_context::llama_context(
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
+    cparams.n_assistant_draft_chain = std::max(1, params.n_assistant_draft_chain);
+
     // initialized later
     cparams.pipeline_parallel = false;
 
@@ -3353,6 +3355,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
+        /*.n_assistant_draft_chain     =*/ 1,
     };
 
     return result;
@@ -3603,6 +3606,18 @@ struct ggml_tensor * llama_get_graph_tensor(llama_context * ctx, const char * na
     return ggml_graph_get_tensor(gf, name);
 }
 
+// Convert an F32 buffer to F16 bytes, appending to dst. Used by the legacy
+// F32 K/V path so existing callers don't have to know the assistant input
+// dtype.
+static void llama_assistant_f32_to_f16_bytes(const float * src, int64_t count,
+                                             std::vector<uint8_t> & dst) {
+    dst.resize((size_t) count * sizeof(uint16_t));
+    uint16_t * out = reinterpret_cast<uint16_t *>(dst.data());
+    for (int64_t i = 0; i < count; ++i) {
+        out[i] = ggml_fp32_to_fp16(src[i]);
+    }
+}
+
 int32_t llama_set_assistant_inputs(
         llama_context * ctx,
         const float * h_backbone,
@@ -3643,10 +3658,82 @@ int32_t llama_set_assistant_inputs(
 
     state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);
     state->tok_embd_in.assign(tok_embd_in, tok_embd_in + want_h_size);
-    state->K_swa      .assign(K_swa,       K_swa       + want_K_swa);
-    state->V_swa      .assign(V_swa,       V_swa       + want_K_swa);
-    state->K_full     .assign(K_full,      K_full      + want_K_full);
-    state->V_full     .assign(V_full,      V_full      + want_K_full);
+
+    // Convert legacy F32 K/V to F16 bytes for the F16 assistant input tensors.
+    llama_assistant_f32_to_f16_bytes(K_swa,  want_K_swa,  state->K_swa);
+    llama_assistant_f32_to_f16_bytes(V_swa,  want_K_swa,  state->V_swa);
+    llama_assistant_f32_to_f16_bytes(K_full, want_K_full, state->K_full);
+    llama_assistant_f32_to_f16_bytes(V_full, want_K_full, state->V_full);
+    state->K_swa_valid_bytes  = state->K_swa.size();
+    state->V_swa_valid_bytes  = state->V_swa.size();
+    state->K_full_valid_bytes = state->K_full.size();
+    state->V_full_valid_bytes = state->V_full.size();
+
+    state->ready = true;
+    return 0;
+}
+
+// Upload the backbone's tok_embd table into the assistant context, so the
+// fused-chain graph can do in-graph argmax + ggml_get_rows to compute the
+// per-step tok_embd_in feedback without GPU<->CPU round-trips between
+// chained drafter steps. Call ONCE after llama_init_from_model on the
+// assistant context, before any drafting.
+//
+// `data` must point to a contiguous F16 [backbone_hidden, n_vocab] buffer
+// in ggml row-major (column-major mathematically; n_embd innermost).
+int32_t llama_assistant_set_backbone_tok_embd(
+        llama_context * ctx,
+        const void * data,
+        size_t       bytes,
+        int64_t      n_vocab) {
+    if (ctx == nullptr || data == nullptr || bytes == 0) return -1;
+    auto * state = ctx->get_asst_inputs();
+    const uint8_t * src = reinterpret_cast<const uint8_t *>(data);
+    state->backbone_tok_embd.assign(src, src + bytes);
+    state->backbone_tok_embd_vocab = n_vocab;
+    state->backbone_tok_embd_dirty = true;
+    return 0;
+}
+
+// Fast-path: caller already has K/V in the assistant input's native dtype
+// (F16) and only the valid prefix needs to be uploaded. Skips the F32
+// dequant and the trailing-zero memset that the legacy API pays. Designed
+// to be paired with raw ggml_backend_tensor_get() readouts of the
+// backbone's F16 K/V cache views.
+int32_t llama_set_assistant_inputs_kv_raw(
+        llama_context * ctx,
+        const float * h_backbone,
+        const float * tok_embd_in,
+        const void * K_swa,  size_t K_swa_bytes,
+        const void * V_swa,  size_t V_swa_bytes,
+        const void * K_full, size_t K_full_bytes,
+        const void * V_full, size_t V_full_bytes,
+        int64_t backbone_hidden,
+        int64_t n_tokens) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+
+    auto * state = ctx->get_asst_inputs();
+    state->backbone_hidden = backbone_hidden;
+    state->n_tokens        = n_tokens;
+
+    const int64_t want_h_size = backbone_hidden * n_tokens;
+    state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);
+    state->tok_embd_in.assign(tok_embd_in, tok_embd_in + want_h_size);
+
+    auto assign_bytes = [](std::vector<uint8_t> & dst, const void * src, size_t n) {
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(src);
+        dst.assign(p, p + n);
+    };
+    assign_bytes(state->K_swa,  K_swa,  K_swa_bytes);
+    assign_bytes(state->V_swa,  V_swa,  V_swa_bytes);
+    assign_bytes(state->K_full, K_full, K_full_bytes);
+    assign_bytes(state->V_full, V_full, V_full_bytes);
+    state->K_swa_valid_bytes  = K_swa_bytes;
+    state->V_swa_valid_bytes  = V_swa_bytes;
+    state->K_full_valid_bytes = K_full_bytes;
+    state->V_full_valid_bytes = V_full_bytes;
 
     state->ready = true;
     return 0;

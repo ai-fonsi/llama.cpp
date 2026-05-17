@@ -97,27 +97,47 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_gemma4_assistant::set_input(const llama_ubatch * /*ubatch*/) {
     if (state == nullptr || !state->ready) {
         // Caller forgot to populate via llama_set_assistant_inputs(). Leave
-        // tensors zero-initialised - decode will run cleanly but produce
-        // garbage. The host-side smoke test catches this case.
+        // tensors as-is - decode will run cleanly but produce garbage. The
+        // host-side smoke test catches this case.
         return;
     }
 
-    auto copy = [](ggml_tensor * t, const std::vector<float> & src) {
-        if (t == nullptr) {
-            return;
-        }
+    // h_backbone / tok_embd_in are always F32; uploaded in full.
+    auto copy_f32 = [](ggml_tensor * t, const std::vector<float> & src) {
+        if (t == nullptr) return;
         const size_t want = (size_t) ggml_nbytes(t);
         const size_t have = src.size() * sizeof(float);
         GGML_ASSERT(have == want && "assistant input buffer size mismatch");
         ggml_backend_tensor_set(t, src.data(), 0, want);
     };
 
-    copy(t_h_backbone,  state->h_backbone);
-    copy(t_tok_embd_in, state->tok_embd_in);
-    copy(t_K_swa,       state->K_swa);
-    copy(t_V_swa,       state->V_swa);
-    copy(t_K_full,      state->K_full);
-    copy(t_V_full,      state->V_full);
+    // K/V are raw bytes in the assistant tensor's native dtype. Only the
+    // valid prefix is uploaded - asst_kq_mask blanks the rest in softmax.
+    auto copy_kv = [](ggml_tensor * t, const std::vector<uint8_t> & src, size_t valid_bytes) {
+        if (t == nullptr || valid_bytes == 0) return;
+        const size_t cap = (size_t) ggml_nbytes(t);
+        GGML_ASSERT(valid_bytes <= cap && "assistant K/V valid range exceeds tensor capacity");
+        GGML_ASSERT(valid_bytes <= src.size() && "assistant K/V staging buffer too small");
+        ggml_backend_tensor_set(t, src.data(), 0, valid_bytes);
+    };
+
+    copy_f32(t_h_backbone,  state->h_backbone);
+    copy_f32(t_tok_embd_in, state->tok_embd_in);
+    copy_kv (t_K_swa,       state->K_swa,  state->K_swa_valid_bytes);
+    copy_kv (t_V_swa,       state->V_swa,  state->V_swa_valid_bytes);
+    copy_kv (t_K_full,      state->K_full, state->K_full_valid_bytes);
+    copy_kv (t_V_full,      state->V_full, state->V_full_valid_bytes);
+
+    // One-shot upload of the backbone tok_embd table for chained drafter steps.
+    // The dirty flag is mutated through the const pointer (the underlying
+    // buffer is owned by llama_context and not const).
+    if (t_backbone_tok_embd != nullptr && state->backbone_tok_embd_dirty) {
+        const size_t want = (size_t) ggml_nbytes(t_backbone_tok_embd);
+        GGML_ASSERT(state->backbone_tok_embd.size() == want &&
+                    "backbone tok_embd byte size mismatch");
+        ggml_backend_tensor_set(t_backbone_tok_embd, state->backbone_tok_embd.data(), 0, want);
+        const_cast<llama_assistant_inputs *>(state)->backbone_tok_embd_dirty = false;
+    }
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
