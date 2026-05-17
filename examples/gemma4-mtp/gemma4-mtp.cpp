@@ -246,8 +246,14 @@ int main(int argc, char ** argv) {
     const int n_ctx = std::max(n_tok + n_predict + 16, 256);
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx     = n_ctx;
+    // For backbone, n_batch must cover the prompt prefill ubatch; n_ubatch
+    // controls how Metal slices each decode call. Combined step+verify uses
+    // batches of at most n_draft + 1 (small - 2..5), but the prompt is one
+    // large ubatch. Keep n_batch == n_ctx so prefill fits; use a smaller
+    // n_ubatch so steady-state decodes can pick smaller-batch Metal kernels
+    // (Q4 GEMM scales poorly with batch on M2 Max).
     cparams.n_batch   = n_ctx;
-    cparams.n_ubatch  = n_ctx;
+    cparams.n_ubatch  = std::max(n_draft + 1, 32);
     cparams.no_perf   = true;
 
     llama_context * ctx_bb = llama_init_from_model(model_bb, cparams);
