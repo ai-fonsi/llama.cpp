@@ -170,6 +170,20 @@ class TensorNameMap:
         MODEL_TENSOR.A_QF_PROJ_LINEAR: (
             "projector.linear",
         ),
+
+        # Gemma 4 Assistant (MTP drafter)
+        MODEL_TENSOR.ASSISTANT_PRE_PROJECTION: (
+            "pre_projection",  # gemma4-assistant
+        ),
+        MODEL_TENSOR.ASSISTANT_POST_PROJECTION: (
+            "post_projection", # gemma4-assistant
+        ),
+        MODEL_TENSOR.ASSISTANT_CENTROIDS: (
+            "masked_embedding.centroids", # gemma4-assistant
+        ),
+        MODEL_TENSOR.ASSISTANT_TOKEN_ORDERING: (
+            "masked_embedding.token_ordering", # gemma4-assistant
+        ),
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {

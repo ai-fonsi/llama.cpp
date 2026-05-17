@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include "llama-context.h" // for struct llama_assistant_inputs
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-batch.h"
@@ -91,6 +92,32 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
         ggml_backend_tensor_set(embd, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(embd));
     }
+}
+
+void llm_graph_input_gemma4_assistant::set_input(const llama_ubatch * /*ubatch*/) {
+    if (state == nullptr || !state->ready) {
+        // Caller forgot to populate via llama_set_assistant_inputs(). Leave
+        // tensors zero-initialised - decode will run cleanly but produce
+        // garbage. The host-side smoke test catches this case.
+        return;
+    }
+
+    auto copy = [](ggml_tensor * t, const std::vector<float> & src) {
+        if (t == nullptr) {
+            return;
+        }
+        const size_t want = (size_t) ggml_nbytes(t);
+        const size_t have = src.size() * sizeof(float);
+        GGML_ASSERT(have == want && "assistant input buffer size mismatch");
+        ggml_backend_tensor_set(t, src.data(), 0, want);
+    };
+
+    copy(t_h_backbone,  state->h_backbone);
+    copy(t_tok_embd_in, state->tok_embd_in);
+    copy(t_K_swa,       state->K_swa);
+    copy(t_V_swa,       state->V_swa);
+    copy(t_K_full,      state->K_full);
+    copy(t_V_full,      state->V_full);
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
@@ -851,6 +878,10 @@ void llm_graph_result::set_outputs() {
     if (t_h_pre_norm != nullptr) {
         ggml_set_output(t_h_pre_norm);
     }
+    // Note: t_last_K_swa / t_last_V_swa / t_last_K_full / t_last_V_full are
+    // views into the KV cache (preallocated, persistent) — they don't need
+    // ggml_set_output, since their data lives in the cache buffer and is
+    // valid for read-back post-decode regardless of compute scheduling.
     for (auto & [seq_id, t] : t_sampled) {
         if (t != nullptr) {
             ggml_set_output(t);

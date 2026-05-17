@@ -1020,6 +1020,51 @@ extern "C" {
     // otherwise: float[n_embd] (1-dimensional)
     LLAMA_API float * llama_get_embeddings_seq(struct llama_context * ctx, llama_seq_id seq_id);
 
+    // Look up a model weight by GGUF tensor name (e.g. "token_embd.weight").
+    // Returns NULL if not present. Use ggml_backend_tensor_get to read individual
+    // rows - the data lives on the model's compute backend (CPU/GPU). [EXPERIMENTAL]
+    LLAMA_API struct ggml_tensor * llama_model_get_tensor(const struct llama_model * model, const char * name);
+
+    // Look up a named tensor from the last built graph (e.g. "asst_h_backbone",
+    // "asst_kv_K_swa", "result_output", etc.). Returns NULL if no graph has
+    // been built yet or if no tensor with this name exists.
+    //
+    // Use the returned ggml_tensor with ggml_backend_tensor_get / ggml_backend_tensor_set
+    // to read its data after a decode, or to populate custom input tensors
+    // before a decode. This is the integration hook that paired models (the
+    // gemma4 backbone and the gemma4-assistant drafter) use to exchange
+    // hidden states and K/V tensors during multi-token-prediction speculative
+    // decoding. [EXPERIMENTAL]
+    LLAMA_API struct ggml_tensor * llama_get_graph_tensor(struct llama_context * ctx, const char * name);
+
+    // Populate the assistant context's host-side input buffers so the next
+    // llama_decode() on ctx feeds them into its named custom inputs (asst_h_backbone,
+    // asst_tok_embd_in, asst_kv_K_swa, asst_kv_V_swa, asst_kv_K_full, asst_kv_V_full).
+    //
+    // Buffer layouts (all F32, ggml convention - innermost dim first):
+    //   h_backbone  : [backbone_hidden, n_tokens]
+    //   tok_embd_in : [backbone_hidden, n_tokens]
+    //   K_swa,V_swa : [head_dim_swa,  n_head_kv_swa,  kv_seq_len]
+    //   K_full,V_full: [head_dim_full, n_head_kv_full, kv_seq_len]
+    //
+    // kv_seq_len must equal the assistant context's n_ctx (per its graph build).
+    // Returns 0 on success, non-zero on size mismatch. [EXPERIMENTAL]
+    LLAMA_API int32_t llama_set_assistant_inputs(
+            struct llama_context * ctx,
+            const float * h_backbone,
+            const float * tok_embd_in,
+            const float * K_swa,  int64_t K_swa_count,
+            const float * V_swa,  int64_t V_swa_count,
+            const float * K_full, int64_t K_full_count,
+            const float * V_full, int64_t V_full_count,
+            int64_t backbone_hidden,
+            int64_t head_dim_swa,
+            int64_t head_dim_full,
+            int64_t n_head_kv_swa,
+            int64_t n_head_kv_full,
+            int64_t kv_seq_len,
+            int64_t n_tokens);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

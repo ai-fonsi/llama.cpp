@@ -127,6 +127,8 @@ class Keys:
         MOE_EVERY_N_LAYERS                = "{arch}.moe_every_n_layers"
         MOE_LATENT_SIZE                   = "{arch}.moe_latent_size"
         NEXTN_PREDICT_LAYERS              = "{arch}.nextn_predict_layers"
+        # Gemma 4 Assistant: hidden dim of the target model this drafter pairs with
+        BACKBONE_HIDDEN_SIZE              = "{arch}.backbone_hidden_size"
         NUM_DEEPSTACK_LAYERS              = "{arch}.n_deepstack_layers"
         POOLING_TYPE                      = "{arch}.pooling_type"
         LOGIT_SCALE                       = "{arch}.logit_scale"
@@ -430,6 +432,7 @@ class MODEL_ARCH(IntEnum):
     GEMMA3           = auto()
     GEMMA3N          = auto()
     GEMMA4           = auto()
+    GEMMA4_ASSISTANT = auto()
     GEMMA_EMBEDDING  = auto()
     STARCODER2       = auto()
     RWKV6            = auto()
@@ -862,6 +865,11 @@ class MODEL_TENSOR(IntEnum):
     NEXTN_HNORM          = auto()
     NEXTN_SHARED_HEAD_HEAD = auto()
     NEXTN_SHARED_HEAD_NORM = auto()
+    # Gemma 4 Assistant (MTP drafter): concat(target_embed(tok), target_hidden) -> pre_projection -> 4 KV-shared layers -> post_projection (next hidden) + lm_head (logits)
+    ASSISTANT_PRE_PROJECTION  = auto() # gemma4-assistant
+    ASSISTANT_POST_PROJECTION = auto() # gemma4-assistant
+    ASSISTANT_CENTROIDS       = auto() # gemma4-assistant (optional optimized output)
+    ASSISTANT_TOKEN_ORDERING  = auto() # gemma4-assistant (optional optimized output)
     # lfm2 audio
     A_ENC_NORM_CONV        = auto()
     A_ENC_LINEAR_POS       = auto()
@@ -945,6 +953,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.GEMMA3:           "gemma3",
     MODEL_ARCH.GEMMA3N:          "gemma3n",
     MODEL_ARCH.GEMMA4:           "gemma4",
+    MODEL_ARCH.GEMMA4_ASSISTANT: "gemma4-assistant",
     MODEL_ARCH.GEMMA_EMBEDDING:  "gemma-embedding",
     MODEL_ARCH.STARCODER2:       "starcoder2",
     MODEL_ARCH.RWKV6:            "rwkv6",
@@ -1407,6 +1416,11 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.NEXTN_HNORM:               "blk.{bid}.nextn.hnorm",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_HEAD:    "blk.{bid}.nextn.shared_head_head",
     MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM:    "blk.{bid}.nextn.shared_head_norm",
+    # Gemma 4 Assistant
+    MODEL_TENSOR.ASSISTANT_PRE_PROJECTION:  "assistant.pre_projection",
+    MODEL_TENSOR.ASSISTANT_POST_PROJECTION: "assistant.post_projection",
+    MODEL_TENSOR.ASSISTANT_CENTROIDS:       "assistant.centroids",
+    MODEL_TENSOR.ASSISTANT_TOKEN_ORDERING:  "assistant.token_ordering",
 }
 
 MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
@@ -2480,6 +2494,27 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.PER_LAYER_PROJ,
         MODEL_TENSOR.PER_LAYER_PROJ_NORM,
         MODEL_TENSOR.PER_LAYER_POST_NORM,
+    ],
+    MODEL_ARCH.GEMMA4_ASSISTANT: [
+        MODEL_TENSOR.ROPE_FREQS,
+        MODEL_TENSOR.TOKEN_EMBD,             # = lm_head (tied)
+        MODEL_TENSOR.OUTPUT,                 # alias of lm_head, may be tied
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.FFN_PRE_NORM,           # pre_feedforward_layernorm
+        MODEL_TENSOR.FFN_POST_NORM,          # post_feedforward_layernorm
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.LAYER_OUT_SCALE,        # layer_scalar
+        MODEL_TENSOR.ASSISTANT_PRE_PROJECTION,
+        MODEL_TENSOR.ASSISTANT_POST_PROJECTION,
+        MODEL_TENSOR.ASSISTANT_CENTROIDS,
+        MODEL_TENSOR.ASSISTANT_TOKEN_ORDERING,
     ],
     MODEL_ARCH.GEMMA_EMBEDDING: [
         MODEL_TENSOR.TOKEN_EMBD,

@@ -800,6 +800,26 @@ struct llama_model_gemma4 : public llama_model_base {
 };
 
 
+// Gemma 4 Assistant (MTP drafter for speculative decoding).
+// This is a small standalone model (4 layers, hidden=256) that pairs with a
+// Gemma 4 text backbone. It does *not* compute its own K/V; instead, at runtime
+// it consumes the backbone's last sliding-attention and last full-attention KV,
+// plus the backbone's last hidden state, to draft N tokens ahead.
+struct llama_model_gemma4_assistant : public llama_model_base {
+    llama_model_gemma4_assistant(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        const llama_model & model;
+
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
 struct llama_model_gemma_embedding : public llama_model_base {
     llama_model_gemma_embedding(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

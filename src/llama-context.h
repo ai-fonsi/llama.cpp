@@ -23,6 +23,29 @@ class llama_io_write_i;
 struct llama_memory_i;
 struct llama_memory_context_i;
 
+// Host-side buffers populated by llama_set_assistant_inputs() and consumed
+// by llm_graph_input_gemma4_assistant::set_input(). Defined at namespace
+// scope (not nested in llama_context) so headers that only see a forward
+// declaration of llama_context can still reference it.
+struct llama_assistant_inputs {
+    int64_t backbone_hidden = 0;
+    int64_t head_dim_swa    = 0;
+    int64_t head_dim_full   = 0;
+    int64_t n_head_kv_swa   = 0;
+    int64_t n_head_kv_full  = 0;
+    int64_t kv_seq_len      = 0;
+    int64_t n_tokens        = 0;
+
+    std::vector<float> h_backbone;   // [backbone_hidden * n_tokens]
+    std::vector<float> tok_embd_in;  // [backbone_hidden * n_tokens]
+    std::vector<float> K_swa;        // [head_dim_swa * n_head_kv_swa * kv_seq_len]
+    std::vector<float> V_swa;        // ditto
+    std::vector<float> K_full;       // [head_dim_full * n_head_kv_full * kv_seq_len]
+    std::vector<float> V_full;       // ditto
+
+    bool ready = false; // becomes true after llama_set_assistant_inputs() succeeds
+};
+
 // stores copy of the memory in device buffer. used for fast state save/load
 struct llama_memory_buffer {
     int n_tensors = 0;
@@ -235,6 +258,25 @@ public:
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
+    // Most recently-built graph result. Used by integration code (e.g. the
+    // gemma4-assistant MTP drafter) to look up named graph tensors via
+    // llama_get_graph_tensor() and exchange data through ggml_backend_tensor_get/set.
+    // Falls back to the reserve-graph result if no decode has been run yet -
+    // the reserve graph has the same structure (built by graph_reserve()) so
+    // named tensors are reachable immediately after llama_init_from_model.
+    llm_graph_result * get_gf_res() const {
+        if (gf_res_prev && gf_res_prev->get_gf()) {
+            return gf_res_prev.get();
+        }
+        return gf_res_reserve.get();
+    }
+
+    // Access the assistant-inputs staging buffers. Used by:
+    //   - llama_set_assistant_inputs() to populate before a decode
+    //   - graph_params() to forward a const pointer into llm_graph_params
+    llama_assistant_inputs       * get_asst_inputs()       { return &asst_inputs; }
+    const llama_assistant_inputs * get_asst_inputs() const { return &asst_inputs; }
+
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
@@ -286,6 +328,11 @@ private:
     // populated only when cparams.embeddings_pre_norm is enabled and the model graph
     // sets llm_graph_result::t_h_pre_norm
     buffer_view<float> embd_pre_norm = {nullptr, 0};
+
+    // Host buffers fed to a gemma4-assistant drafter context's named inputs
+    // by llm_graph_input_gemma4_assistant::set_input(). Populated by the
+    // public llama_set_assistant_inputs() API before each llama_decode().
+    llama_assistant_inputs asst_inputs;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

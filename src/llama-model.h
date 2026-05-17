@@ -555,6 +555,12 @@ struct llama_model {
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
+    // gemma4-assistant (MTP drafter for speculative decoding)
+    struct ggml_tensor * assistant_pre_projection  = nullptr; // [2*backbone_hidden, hidden]
+    struct ggml_tensor * assistant_post_projection = nullptr; // [hidden, backbone_hidden] - seeds next draft step
+    struct ggml_tensor * assistant_centroids       = nullptr; // [hidden, num_centroids] - optional top-k output gating
+    struct ggml_tensor * assistant_token_ordering  = nullptr; // [vocab] I32 - canonical token->cluster mapping
+
     std::vector<llama_layer> layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma

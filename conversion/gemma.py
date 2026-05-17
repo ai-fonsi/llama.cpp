@@ -765,6 +765,141 @@ class Gemma4Model(Gemma3Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("Gemma4AssistantForCausalLM")
+class Gemma4AssistantModel(Gemma3Model):
+    """Gemma 4 Assistant (MTP drafter for speculative decoding).
+
+    Pairs with a Gemma 4 text backbone. The drafter takes
+        inputs_embeds = concat(target_embed(token), target_last_hidden)  # 2*backbone_hidden
+    runs `pre_projection` -> 4 small transformer layers (all KV-shared with the
+    backbone's last sliding / last full attention layer) -> `post_projection`
+    (back to backbone hidden size, used to seed the next draft step) plus an
+    lm_head (tied to embed_tokens) for the drafted token's logits.
+    """
+
+    model_arch = gguf.MODEL_ARCH.GEMMA4_ASSISTANT
+
+    def norm_shift(self, name: str) -> float:
+        # Gemma 4 RMSNorm does *not* add 1.0 to the weight (unlike Gemma 3).
+        # Mirror Gemma4Model's override so we don't poison the assistant's
+        # norm weights with an off-by-one bias.
+        del name
+        return 0.0
+
+    def set_vocab(self):
+        # reuse the Gemma 4 vocab path; the assistant ships its own tokenizer files
+        # (same vocabulary as the backbone)
+        vocab = gguf.LlamaHfVocab(self.dir_model)
+        tokens = []
+        scores = []
+        toktypes = []
+        for text, score, toktype in vocab.all_tokens():
+            tokens.append(text)
+            scores.append(score)
+            toktypes.append(toktype)
+        assert len(tokens) == vocab.vocab_size
+
+        self.gguf_writer.add_tokenizer_model("gemma4")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_scores(scores)
+        self.gguf_writer.add_token_types(toktypes)
+
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        special_vocab.add_to_gguf(self.gguf_writer)
+        self.gguf_writer.add_add_space_prefix(False)
+        self.gguf_writer.add_add_bos_token(True)
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+        # The outer Gemma4AssistantConfig keeps `backbone_hidden_size` at the
+        # top level even after text_config is merged.
+        backbone_hidden_size = self.find_hparam(["backbone_hidden_size"])
+        self.gguf_writer.add_backbone_hidden_size(backbone_hidden_size)
+
+        # Every layer reuses KV from the backbone (no k/v projections stored)
+        n_layers = self.hparams["num_hidden_layers"]
+        self.gguf_writer.add_shared_kv_layers(n_layers)
+
+        # Sliding / full attention pattern (mirrors the layer_types of the backbone's last layers)
+        swa_layers = [t == "sliding_attention" for t in self.hparams["layer_types"]]
+        self.gguf_writer.add_sliding_window_pattern(swa_layers)
+        if (sw := self.hparams.get("sliding_window")) is not None:
+            self.gguf_writer.add_sliding_window(sw)
+
+        # head_dim differs for sliding vs full layers, matching the backbone
+        head_dim_full = self.hparams["global_head_dim"]
+        head_dim_swa  = self.hparams["head_dim"]
+        self.gguf_writer.add_key_length(head_dim_full)
+        self.gguf_writer.add_value_length(head_dim_full)
+        self.gguf_writer.add_key_length_swa(head_dim_swa)
+        self.gguf_writer.add_value_length_swa(head_dim_swa)
+
+        # RoPE dims (full layers use proportional p-RoPE, see generate_extra_tensors)
+        partial_rotary_factor_swa = self.hparams.get("partial_rotary_factor", 1.0)
+        n_rot_full = int(head_dim_full)  # "proportional"
+        n_rot_swa  = int(head_dim_swa * partial_rotary_factor_swa)
+        self.gguf_writer.add_rope_dimension_count(n_rot_full)
+        self.gguf_writer.add_rope_dimension_count_swa(n_rot_swa)
+
+        # num_kv_heads: per-layer (different for sliding vs full)
+        num_kv_full = self.hparams.get("num_global_key_value_heads")
+        num_kv_swa  = self.hparams.get("num_key_value_heads")
+        if num_kv_full is not None and num_kv_swa is not None:
+            value_arr = [num_kv_swa if is_swa else num_kv_full for is_swa in swa_layers]
+            self.gguf_writer.add_head_count_kv(value_arr)
+
+        # masked_embedding output mode: top-k centroid filtering during lm_head
+        # computation. Without this metadata the runtime falls back to direct
+        # lm_head, which is correct but slower.
+        outer = ModelBase.load_hparams(self.dir_model, is_mistral_format=False)
+        if outer.get("use_ordered_embeddings"):
+            arch_name = gguf.MODEL_ARCH_NAMES[self.model_arch]
+            self.gguf_writer.add_uint32(f"{arch_name}.num_centroids", outer["num_centroids"])
+            self.gguf_writer.add_uint32(f"{arch_name}.centroid_intermediate_top_k", outer["centroid_intermediate_top_k"])
+
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        # full-attention layers use the same proportional p-RoPE setup as the
+        # backbone; emit ROPE_FREQS with explicit unrotated dims.
+        rope_params_full = self.hparams["rope_parameters"]["full_attention"]
+        assert rope_params_full["rope_type"] == "proportional"
+        head_dim_full = self.hparams["global_head_dim"]
+        partial_rotary_factor_full = rope_params_full["partial_rotary_factor"]
+        n_rot_full = int(head_dim_full * partial_rotary_factor_full / 2)
+        n_unrot_full = int(head_dim_full / 2) - n_rot_full
+        values = [1.0] * n_rot_full + [1e30] * n_unrot_full
+        rope_freqs_full = torch.tensor(values, dtype=torch.float32)
+        yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), rope_freqs_full)
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+        # Buffers without a `.weight` suffix - normalise so the tensor map
+        # looks them up cleanly: layer_scalar and masked_embedding.token_ordering.
+        if name.endswith("layer_scalar") or name.endswith("token_ordering"):
+            name = name + ".weight"
+        return super().filter_tensors((name, gen))
+
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # token_ordering is an integer index buffer - store as I32 (one element
+        # per vocab token, values < num_centroids * tokens_per_centroid). The
+        # masked_embedding output mode in the assistant model uses this to gate
+        # the lm_head computation to a small set of clusters per token.
+        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.ASSISTANT_TOKEN_ORDERING, bid):
+            return gguf.GGMLQuantizationType.I32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # token_ordering arrives here cast to float32 (the conversion base
+        # converts any non-fp16/fp32 dtype). All values are < 2^18 so the
+        # round-trip via float32 is exact - cast back to int32 for storage.
+        if name.endswith("token_ordering.weight"):
+            data_torch = data_torch.to(torch.int32)
+            yield (self.format_tensor_name(gguf.MODEL_TENSOR.ASSISTANT_TOKEN_ORDERING), data_torch)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("Gemma4ForConditionalGeneration")
 class Gemma4VisionAudioModel(MmprojModel):
     has_audio_encoder = True

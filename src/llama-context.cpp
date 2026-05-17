@@ -2287,6 +2287,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.asst_inputs =*/ &asst_inputs,
     };
 }
 
@@ -3568,6 +3569,87 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
     ctx->synchronize();
 
     return ctx->get_embeddings_seq(seq_id);
+}
+
+struct ggml_tensor * llama_model_get_tensor(const llama_model * model, const char * name) {
+    if (model == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    for (const auto & kv : model->tensors_by_name) {
+        if (kv.first == name) {
+            return kv.second;
+        }
+    }
+    return nullptr;
+}
+
+struct ggml_tensor * llama_get_graph_tensor(llama_context * ctx, const char * name) {
+    if (ctx == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    // No synchronize here: callers populate input tensors *before* the next
+    // decode (no compute outstanding) and read output tensors *after* a
+    // synchronized decode (e.g. via llama_get_logits()), so the data is in
+    // sync by construction. Adding a forced synchronize would defeat the
+    // ability to set inputs while a prior decode is still in flight.
+    auto * res = ctx->get_gf_res();
+    if (res == nullptr) {
+        return nullptr;
+    }
+    auto * gf = res->get_gf();
+    if (gf == nullptr) {
+        return nullptr;
+    }
+    return ggml_graph_get_tensor(gf, name);
+}
+
+int32_t llama_set_assistant_inputs(
+        llama_context * ctx,
+        const float * h_backbone,
+        const float * tok_embd_in,
+        const float * K_swa,  int64_t K_swa_count,
+        const float * V_swa,  int64_t V_swa_count,
+        const float * K_full, int64_t K_full_count,
+        const float * V_full, int64_t V_full_count,
+        int64_t backbone_hidden,
+        int64_t head_dim_swa,
+        int64_t head_dim_full,
+        int64_t n_head_kv_swa,
+        int64_t n_head_kv_full,
+        int64_t kv_seq_len,
+        int64_t n_tokens) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+
+    const int64_t want_h_size   = backbone_hidden * n_tokens;
+    const int64_t want_K_swa    = head_dim_swa  * n_head_kv_swa  * kv_seq_len;
+    const int64_t want_K_full   = head_dim_full * n_head_kv_full * kv_seq_len;
+    if (K_swa_count  != want_K_swa  ||
+        V_swa_count  != want_K_swa  ||
+        K_full_count != want_K_full ||
+        V_full_count != want_K_full) {
+        return -2;
+    }
+
+    auto * state = ctx->get_asst_inputs();
+    state->backbone_hidden = backbone_hidden;
+    state->head_dim_swa    = head_dim_swa;
+    state->head_dim_full   = head_dim_full;
+    state->n_head_kv_swa   = n_head_kv_swa;
+    state->n_head_kv_full  = n_head_kv_full;
+    state->kv_seq_len      = kv_seq_len;
+    state->n_tokens        = n_tokens;
+
+    state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);
+    state->tok_embd_in.assign(tok_embd_in, tok_embd_in + want_h_size);
+    state->K_swa      .assign(K_swa,       K_swa       + want_K_swa);
+    state->V_swa      .assign(V_swa,       V_swa       + want_K_swa);
+    state->K_full     .assign(K_full,      K_full      + want_K_full);
+    state->V_full     .assign(V_full,      V_full      + want_K_full);
+
+    state->ready = true;
+    return 0;
 }
 
 void llama_set_embeddings_pre_norm(llama_context * ctx, bool value, bool masked) {

@@ -58,6 +58,10 @@ def quantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
         return data.astype(np.float32, copy=False)
     elif qtype == GGMLQuantizationType.F16:
         return data.astype(np.float16, copy=False)
+    elif qtype == GGMLQuantizationType.I32:
+        # I32 isn't a quantised format - it's a raw integer storage class used
+        # for index/lookup buffers (e.g. gemma4-assistant token_ordering).
+        return data.astype(np.int32, copy=False)
     elif (q := _type_traits.get(qtype)) is not None:
         return q.quantize(data)
     else:

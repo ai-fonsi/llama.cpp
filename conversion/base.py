@@ -813,7 +813,8 @@ class ModelBase:
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
 
                 # Most of the codebase that takes in 1D tensors or norms only handles F32 tensors
-                if n_dims <= 1 or new_name.endswith("_norm.weight"):
+                # (skip the override when tensor_force_quant has explicitly chosen another type)
+                if (n_dims <= 1 or new_name.endswith("_norm.weight")) and isinstance(data_qtype, bool):
                     data_qtype = gguf.GGMLQuantizationType.F32
 
                 # Conditions should closely match those in llama_model_quantize_internal in llama.cpp
@@ -2339,7 +2340,8 @@ class LazyTorchTensor(gguf.LazyBase):
     _dtype_map: dict[torch.dtype, type] = {
         torch.float16: np.float16,
         torch.float32: np.float32,
-        torch.uint8: np.uint8,
+        torch.int32:   np.int32,    # for I32 buffers (e.g. gemma4-assistant token_ordering)
+        torch.uint8:   np.uint8,
     }
 
     # only used when byteswapping data. Only correct size is needed

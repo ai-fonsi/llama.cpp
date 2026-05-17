@@ -121,6 +121,34 @@ public:
     const int64_t n_embd = 0;
 };
 
+// Custom inputs for the Gemma 4 Assistant (MTP drafter). The drafter receives:
+//   - h_backbone  : the backbone's pre-norm hidden state at the seed position
+//   - tok_embd_in : the backbone's tok_embd row for the previous token
+//   - K_swa/V_swa : backbone's last sliding-attn layer's KV cache history
+//   - K_full/V_full: backbone's last full-attn layer's KV cache history
+// The host-side speculative loop populates these via llama_set_assistant_inputs()
+// before each llama_decode() on the assistant context. The pointer to the
+// per-context buffer struct is plumbed through llm_graph_params::asst_inputs.
+struct llama_assistant_inputs;
+
+class llm_graph_input_gemma4_assistant : public llm_graph_input_i {
+public:
+    llm_graph_input_gemma4_assistant(const llama_assistant_inputs * state) : state(state) {}
+    virtual ~llm_graph_input_gemma4_assistant() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    ggml_tensor * t_h_backbone  = nullptr;
+    ggml_tensor * t_tok_embd_in = nullptr;
+    ggml_tensor * t_K_swa       = nullptr;
+    ggml_tensor * t_V_swa       = nullptr;
+    ggml_tensor * t_K_full      = nullptr;
+    ggml_tensor * t_V_full      = nullptr;
+
+private:
+    const llama_assistant_inputs * state;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
@@ -569,6 +597,13 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // Per-decode host buffers consumed by paired-drafter architectures
+    // (currently: LLM_ARCH_GEMMA4_ASSISTANT). The host populates these via
+    // llama_set_assistant_inputs() prior to each llama_decode() on the
+    // assistant context; the graph's set_input() copies them to GPU tensors.
+    // nullptr for all other arches.
+    const llama_assistant_inputs * asst_inputs = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -675,6 +710,16 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_pre_norm  = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // Last K/V tensors per attention type, captured by archs that pair with an
+    // external drafter (gemma4 + gemma4-assistant for MTP). For each layer-type
+    // these are the K and V of the deepest layer of that type that still owns
+    // a KV cache, i.e. the same tensors a KV-sharing layer would attend to.
+    // Layout matches the standard ggml attention path: [head_dim, n_head_kv, n_tokens].
+    ggml_tensor * t_last_K_swa  = nullptr;
+    ggml_tensor * t_last_V_swa  = nullptr;
+    ggml_tensor * t_last_K_full = nullptr;
+    ggml_tensor * t_last_V_full = nullptr;
 
     std::map<llama_seq_id, ggml_tensor*> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor*> t_candidates;

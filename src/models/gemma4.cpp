@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
@@ -234,9 +237,69 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
             cb(Kcur, "Kcur_pos", il);
 
+            // DIAG: expose current-step Kcur (post-RoPE) for the LAST KV-owning layer
+            // of each type. Same uniqueness rule as for the cache-view stash above.
+            {
+                bool is_last_kv_of_type = true;
+                for (int jl = il + 1; jl < n_layer && hparams.has_kv(jl); ++jl) {
+                    if (hparams.is_swa(jl) == hparams.is_swa(il)) {
+                        is_last_kv_of_type = false;
+                        break;
+                    }
+                }
+                if (is_last_kv_of_type) {
+                    ggml_tensor * kcur_dup = ggml_cont(ctx0, Kcur);
+                    ggml_tensor * vcur_dup = ggml_cont(ctx0, Vcur);
+                    if (hparams.is_swa(il)) {
+                        ggml_set_name(kcur_dup, "backbone_Kcur_swa");
+                        ggml_set_name(vcur_dup, "backbone_Vcur_swa");
+                    } else {
+                        ggml_set_name(kcur_dup, "backbone_Kcur_full");
+                        ggml_set_name(vcur_dup, "backbone_Vcur_full");
+                    }
+                    ggml_build_forward_expand(gf, kcur_dup);
+                    ggml_build_forward_expand(gf, vcur_dup);
+                }
+            }
+
             cur = build_attn(inp_attn, model.layers[il].wo,
                     nullptr, model.layers[il].wo_s, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                     hparams.f_attention_scale, il);
+
+            // Stash the cache views for the LAST KV-owning layer of each attention
+            // type, so a paired drafter (gemma4-assistant) can read them after this
+            // decode completes via llama_get_graph_tensor().
+            //
+            // CRITICAL: ggml_graph_get_tensor returns the FIRST tensor matching a name,
+            // so we must only assign each name ONCE. We detect "the last KV-owning
+            // layer of this type" by scanning ahead in hparams.
+            bool is_last_kv_layer_of_type = true;
+            for (int jl = il + 1; jl < n_layer && hparams.has_kv(jl); ++jl) {
+                if (hparams.is_swa(jl) == hparams.is_swa(il)) {
+                    is_last_kv_layer_of_type = false;
+                    break;
+                }
+            }
+            if (is_last_kv_layer_of_type) {
+                const auto * mctx_iswa = inp_attn->mctx;
+                const llama_kv_cache_context * mctx_layer =
+                    hparams.is_swa(il) ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+                ggml_tensor * k_hist = ggml_cont(ctx0, mctx_layer->get_k(ctx0, il));
+                ggml_tensor * v_hist = ggml_cont(ctx0, mctx_layer->get_v(ctx0, il));
+                if (hparams.is_swa(il)) {
+                    res->t_last_K_swa = k_hist;
+                    res->t_last_V_swa = v_hist;
+                    ggml_set_name(k_hist, "backbone_last_K_swa");
+                    ggml_set_name(v_hist, "backbone_last_V_swa");
+                } else {
+                    res->t_last_K_full = k_hist;
+                    res->t_last_V_full = v_hist;
+                    ggml_set_name(k_hist, "backbone_last_K_full");
+                    ggml_set_name(v_hist, "backbone_last_V_full");
+                }
+                ggml_build_forward_expand(gf, k_hist);
+                ggml_build_forward_expand(gf, v_hist);
+            }
         } else {
             // reuse KV cache of earlier layers
             cur = build_attn(inp_attn,
@@ -372,11 +435,23 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
     }
     cur = inpL;
 
+    // Save pre-norm hidden state: consumed by the Gemma 4 Assistant drafter
+    // (MTP) during speculative decoding. Available via llm_graph_result::get_h_pre_norm()
+    // or by name via llama_get_graph_tensor(ctx, "backbone_h_pre_norm").
+    cb(cur, "h_pre_norm", -1);
+    ggml_set_name(cur, "backbone_h_pre_norm");
+    res->t_h_pre_norm = cur;
+
     cur = build_norm(cur,
             model.output_norm, nullptr,
             LLM_NORM_RMS, -1);
 
     cb(cur, "result_norm", -1);
+    // Also expose the post-norm hidden state by an unambiguous name so the
+    // Gemma 4 Assistant drafter can fetch it via llama_get_graph_tensor().
+    // HF's Gemma4Model.forward() returns this as `last_hidden_state`, which is
+    // what the assistant's pre_projection takes as its h_backbone input.
+    ggml_set_name(cur, "backbone_h_post_norm");
     res->t_embd = cur;
 
     // lm_head

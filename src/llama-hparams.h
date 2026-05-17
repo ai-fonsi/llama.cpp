@@ -94,6 +94,16 @@ struct llama_hparams {
 
     bool kv_only_nextn = false; // if true, only the last nextn_predict_layers blocks have a KV cache (MTP head arches)
 
+    // Gemma 4 Assistant (MTP drafter): hidden size of the target/backbone model this drafter pairs with.
+    // The drafter's inputs are concat(target_embed(tok), target_hidden) of size 2*backbone_hidden_size,
+    // and its post_projection emits a vector of size backbone_hidden_size used to seed the next draft step.
+    uint32_t backbone_hidden_size = 0;
+
+    // Gemma 4 Assistant masked-embedding output (centroid-gated top-k logits).
+    // 0 means the optimisation is disabled and the runtime falls back to a full lm_head matmul.
+    uint32_t num_centroids               = 0;
+    uint32_t centroid_intermediate_top_k = 0;
+
     float f_norm_eps;
     float f_norm_rms_eps;
     float f_norm_group_eps;
