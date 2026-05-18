@@ -21,15 +21,16 @@
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
-    {"none",          COMMON_SPECULATIVE_TYPE_NONE},
-    {"draft-simple",  COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
-    {"draft-eagle3",  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
-    {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
-    {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
-    {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
-    {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
-    {"ngram-mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"none",                  COMMON_SPECULATIVE_TYPE_NONE},
+    {"draft-simple",          COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
+    {"draft-eagle3",          COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
+    {"draft-mtp",             COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-gemma4-assist",   COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST},
+    {"ngram-simple",          COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
+    {"ngram-map-k",           COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+    {"ngram-map-k4v",         COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+    {"ngram-mod",             COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+    {"ngram-cache",           COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
 };
 
 struct common_speculative_config {
@@ -702,6 +703,465 @@ struct common_speculative_state_draft_mtp : public common_speculative_impl {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Gemma 4 Assistant speculative state
+//
+// Drafts tokens for a Gemma 4 backbone using a small, separate "Gemma 4
+// Assistant" model (LLM_ARCH_GEMMA4_ASSISTANT). Unlike Qwen-style in-model
+// MTP, the assistant is loaded from a separate GGUF file and has NO KV
+// cache of its own - every layer reuses the backbone's K/V via named graph
+// inputs (asst_kv_K_swa, asst_kv_V_swa, asst_kv_K_full, asst_kv_V_full).
+//
+// Per HF "SinglePositionMultiTokenCandidateGenerator" semantics:
+//   - All chained drafter forwards share one RoPE input position (the
+//     "anchor" - the last accepted token's position).
+//   - Each chain step takes the previous step's h_pre_norm as the new
+//     h_seed, paired with the embedding of the previously-predicted token.
+//
+// Integration outline:
+//   process() : after the target decodes its batch, capture h_post_norm
+//               rows and the token IDs per sequence into verify_h/verify_t.
+//               No drafter llama_decode here (drafter has no own cache).
+//   accept()  : roll pending_h/pending_t to the row at the accepted index.
+//   draft()   : for each drafting seq, read the backbone's last K/V
+//               cache views, run a warmup drafter step (bridges h from
+//               anchor to anchor+1) + n_max real drafter steps that chain
+//               h_pre_norm forward; sample one token per step.
+//
+struct common_speculative_state_draft_gemma4_assist : public common_speculative_impl {
+    common_params_speculative_draft params;
+
+    // n_embd of the backbone (== drafter's "backbone_hidden_size").
+    int32_t n_embd_bb = 0;
+    // Drafter's K/V input page count (assistant's n_ctx). Backbone's K/V
+    // cache view we upload may have fewer valid positions; the mask blanks
+    // the rest in the assistant's softmax.
+    int32_t kv_seq_len = 0;
+
+    // Sampler per drafting sequence (greedy top_k=1 for lossless verify).
+    std::vector<common_sampler_ptr> smpls;
+
+    // Per-seq carryover (state at "last accepted position" feeding next draft()).
+    std::vector<std::vector<float>> pending_h;     // [n_seq][n_embd_bb]
+    std::vector<llama_token>         pending_t;    // [n_seq]
+    // Verify-batch snapshot, used by accept() to roll back pending_h/t to
+    // the accepted row. Rows are stored in batch-position order.
+    std::vector<std::vector<float>>        verify_h; // [n_seq][n_rows * n_embd_bb]
+    std::vector<std::vector<llama_token>>  verify_t; // [n_seq][n_rows]
+
+    // Drafter's persistent F16 staging for K/V views (sized on first use).
+    std::vector<uint8_t> bufK_swa, bufV_swa, bufK_full, bufV_full;
+    // Persistent scratch for tok_embd row reads — every chained drafter step
+    // reads one row, so allocating per-call costs a malloc + free per step.
+    mutable std::vector<uint8_t> tok_embd_raw_buf;
+    // Read-once backbone integration tensors (stable across reused graph builds).
+    ggml_tensor * bb_h_post_norm = nullptr;
+    ggml_tensor * bb_K_swa = nullptr, * bb_V_swa = nullptr;
+    ggml_tensor * bb_K_full = nullptr, * bb_V_full = nullptr;
+    ggml_tensor * bb_tok_embd = nullptr;
+    // Drafter integration tensors.
+    ggml_tensor * dr_kq_mask = nullptr;
+
+    common_speculative_state_draft_gemma4_assist(const common_params_speculative & p, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST, n_seq)
+        , params(p.draft)
+    {
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+        GGML_ASSERT(ctx_tgt && ctx_dft && "gemma4-assist requires ctx_tgt and ctx_dft");
+
+        n_embd_bb = llama_model_n_embd(llama_get_model(ctx_tgt));
+
+        // Arch compat: target=gemma4, draft=gemma4-assistant. The named
+        // integration tensors (backbone_h_post_norm, asst_kv_*, etc.) are
+        // only emitted by these two arches.
+        char arch_t[64] = {}, arch_d[64] = {};
+        llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch_t, sizeof(arch_t));
+        llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch_d, sizeof(arch_d));
+        if (std::string(arch_t) != "gemma4" || std::string(arch_d) != "gemma4-assistant") {
+            throw std::runtime_error(
+                std::string("gemma4-assist: arch mismatch (target=") + arch_t +
+                ", draft=" + arch_d + "); expected gemma4 + gemma4-assistant");
+        }
+
+        // Vocab compat: drafter must share tokenizer/vocab with backbone.
+        const bool ok = common_speculative_are_compatible(llama_get_model(ctx_tgt), llama_get_model(ctx_dft));
+        if (!ok) {
+            throw std::runtime_error("gemma4-assist: drafter and backbone vocabs are not compatible");
+        }
+
+        // Backbone token embedding table (rows read on the host per drafter step
+        // to build asst_tok_embd_in inputs). Hot path but small per row.
+        bb_tok_embd = llama_model_get_tensor(llama_get_model(ctx_tgt), "token_embd.weight");
+        GGML_ASSERT(bb_tok_embd && "backbone has no token_embd.weight");
+
+        smpls.resize(n_seq);
+        for (auto & s : smpls) {
+            common_params_sampling sparams;
+            sparams.no_perf  = false;
+            sparams.top_k    = 1; // greedy: required for lossless verify
+            sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+            s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
+        }
+
+        pending_h.assign(n_seq, std::vector<float>(n_embd_bb, 0.0f));
+        pending_t.assign(n_seq, 0);
+        verify_h.assign(n_seq, {});
+        verify_t.assign(n_seq, {});
+    }
+
+    ~common_speculative_state_draft_gemma4_assist() override = default;
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
+        // noop - per-seq state is initialised lazily in process().
+    }
+
+    // Look up backbone integration tensors after the first target decode.
+    // Pointers are stable across reused graph builds, so do this once.
+    void resolve_bb_tensors() {
+        if (bb_h_post_norm) return;
+        auto * ctx_tgt = params.ctx_tgt;
+        bb_h_post_norm = llama_get_graph_tensor(ctx_tgt, "backbone_h_post_norm");
+        bb_K_swa       = llama_get_graph_tensor(ctx_tgt, "backbone_last_K_swa");
+        bb_V_swa       = llama_get_graph_tensor(ctx_tgt, "backbone_last_V_swa");
+        bb_K_full      = llama_get_graph_tensor(ctx_tgt, "backbone_last_K_full");
+        bb_V_full      = llama_get_graph_tensor(ctx_tgt, "backbone_last_V_full");
+        GGML_ASSERT(bb_h_post_norm && bb_K_swa && bb_V_swa && bb_K_full && bb_V_full
+                    && "backbone did not expose Gemma 4 MTP integration tensors");
+    }
+    void resolve_dr_tensors() {
+        if (dr_kq_mask) return;
+        auto * ctx_dft = params.ctx_dft;
+        ggml_tensor * dr_K_swa_t = llama_get_graph_tensor(ctx_dft, "asst_kv_K_swa");
+        dr_kq_mask               = llama_get_graph_tensor(ctx_dft, "asst_kq_mask");
+        GGML_ASSERT(dr_K_swa_t && dr_kq_mask && "drafter did not expose assistant integration tensors");
+        kv_seq_len = (int32_t) dr_K_swa_t->ne[2];
+    }
+
+    bool process(const llama_batch & batch_in) override {
+        if (batch_in.n_tokens <= 0 || batch_in.token == nullptr || batch_in.embd != nullptr) {
+            return true;
+        }
+        resolve_bb_tensors();
+        // h_post_norm and the backbone K/V capture nodes are populated by
+        // the target's just-completed decode. On Metal, the host pointer is
+        // not guaranteed to reflect the committed values until the GPU
+        // command queue has drained. Sync once here so all subsequent
+        // ggml_backend_tensor_get calls in this process() see fresh data.
+        llama_synchronize(params.ctx_tgt);
+
+        // Per-seq batch index of each "output" position (batch.logits[k]==1).
+        // The backbone's h_post_norm only contains rows for output positions
+        // (inp_out_ids selects them in the graph). For prefill the driver
+        // typically asks for one output (last token); for verify it asks for
+        // all positions.
+        //
+        // The batch may come from llama_batch_get_one() with null logits/seq_id
+        // arrays - default to "last position only" output and seq_id=0.
+        std::vector<std::vector<int32_t>> out_idx(n_seq); // batch indices, in row order
+
+        for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
+            // Output selection: explicit logits[] if present, else assume only last position.
+            if (batch_in.logits) {
+                if (!batch_in.logits[k]) continue;
+            } else {
+                if (k != batch_in.n_tokens - 1) continue;
+            }
+            // Seq assignment: explicit seq_id[][] if present, else assume seq=0.
+            llama_seq_id sid = 0;
+            if (batch_in.seq_id && batch_in.n_seq_id) {
+                if (batch_in.n_seq_id[k] != 1) continue; // skip multi-seq tokens
+                sid = batch_in.seq_id[k][0];
+            }
+            if (sid < 0 || sid >= (llama_seq_id) n_seq) continue;
+            out_idx[sid].push_back(k);
+        }
+
+        // Read full h_post_norm (shape [n_embd, n_outputs]). Dequantises if non-F32.
+        const int64_t n_embd_t = bb_h_post_norm->ne[0];
+        const int64_t n_rows_t = bb_h_post_norm->ne[1];
+        std::vector<float> h_all((size_t) n_embd_t * n_rows_t);
+        {
+            const size_t bytes = ggml_nbytes(bb_h_post_norm);
+            std::vector<uint8_t> raw(bytes);
+            ggml_backend_tensor_get(bb_h_post_norm, raw.data(), 0, bytes);
+            const ggml_type t = bb_h_post_norm->type;
+            const size_t n_elem = (size_t) n_embd_t * n_rows_t;
+            switch (t) {
+                case GGML_TYPE_F32:
+                    std::memcpy(h_all.data(), raw.data(), bytes);
+                    break;
+                case GGML_TYPE_F16: {
+                    const uint16_t * src = (const uint16_t *) raw.data();
+                    for (size_t i = 0; i < n_elem; ++i) h_all[i] = ggml_fp16_to_fp32(src[i]);
+                    break;
+                }
+                default: {
+                    const auto * tr = ggml_get_type_traits(t);
+                    GGML_ASSERT(tr && tr->to_float && "unsupported h_post_norm dtype");
+                    tr->to_float(raw.data(), h_all.data(), n_elem);
+                }
+            }
+        }
+
+        // Order across seqs in out_idx must match the order rows appear in
+        // h_all. Both are constructed by scanning the batch in order, so a
+        // global running row counter assigns each seq's idx → row.
+        std::vector<int32_t> row_for_idx(batch_in.n_tokens, -1);
+        {
+            int32_t row = 0;
+            for (int32_t k = 0; k < batch_in.n_tokens; ++k) {
+                if (batch_in.logits) {
+                    if (!batch_in.logits[k]) continue;
+                } else {
+                    if (k != batch_in.n_tokens - 1) continue;
+                }
+                row_for_idx[k] = row++;
+            }
+            GGML_ASSERT((int64_t) row == n_rows_t && "n_outputs mismatch h_post_norm rows");
+        }
+
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            const auto & idx = out_idx[sid];
+            if (idx.empty()) continue;
+            const int32_t n_rows = (int32_t) idx.size();
+            verify_h[sid].resize((size_t) n_rows * n_embd_t);
+            verify_t[sid].resize(n_rows);
+            for (int32_t i = 0; i < n_rows; ++i) {
+                const int32_t k    = idx[i];
+                const int32_t row  = row_for_idx[k];
+                const float * src  = h_all.data() + (size_t) row * n_embd_t;
+                std::memcpy(verify_h[sid].data() + (size_t) i * n_embd_t,
+                            src, (size_t) n_embd_t * sizeof(float));
+                verify_t[sid][i] = batch_in.token[k];
+            }
+            // Default pending to LAST captured row (= last batch position with logits=1).
+            // accept() rolls this back if some drafts were rejected.
+            std::memcpy(pending_h[sid].data(),
+                        verify_h[sid].data() + (size_t)(n_rows - 1) * n_embd_t,
+                        (size_t) n_embd_t * sizeof(float));
+            pending_t[sid] = verify_t[sid][n_rows - 1];
+        }
+        return true;
+    }
+
+    // After verify, the driver tells us how many drafts were accepted per seq.
+    // Roll pending_h/t back to the row at that index so draft() works from
+    // the right state.
+    void accept(llama_seq_id sid, uint16_t n_accepted) override {
+        if (sid < 0 || sid >= (llama_seq_id) n_seq) return;
+        const int32_t n_rows = (int32_t) verify_t[sid].size();
+        if (n_rows <= 0) return;
+        const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        std::memcpy(pending_h[sid].data(),
+                    verify_h[sid].data() + (size_t) i_h * n_embd_bb,
+                    (size_t) n_embd_bb * sizeof(float));
+        pending_t[sid] = verify_t[sid][i_h];
+    }
+
+    // Read one row of the backbone token-embed table as F32 (dequantises).
+    bool read_tok_embd_row_f32(llama_token tok, std::vector<float> & out) const {
+        const size_t row_bytes = ggml_row_size(bb_tok_embd->type, n_embd_bb);
+        if (tok_embd_raw_buf.size() < row_bytes) tok_embd_raw_buf.resize(row_bytes);
+        uint8_t * raw = tok_embd_raw_buf.data();
+        ggml_backend_tensor_get(bb_tok_embd, raw, (size_t) tok * row_bytes, row_bytes);
+        if ((int) out.size() != n_embd_bb) out.resize(n_embd_bb);
+        switch (bb_tok_embd->type) {
+            case GGML_TYPE_F32:
+                std::memcpy(out.data(), raw, row_bytes);
+                return true;
+            case GGML_TYPE_F16: {
+                const uint16_t * src = (const uint16_t *) raw;
+                for (int i = 0; i < n_embd_bb; ++i) out[i] = ggml_fp16_to_fp32(src[i]);
+                return true;
+            }
+            default: {
+                const auto * tr = ggml_get_type_traits(bb_tok_embd->type);
+                if (!tr || !tr->to_float) return false;
+                tr->to_float(raw, out.data(), n_embd_bb);
+                return true;
+            }
+        }
+    }
+
+    // Read a backbone K/V cache view straight into `dst` as F16 bytes
+    // (drafter's input dtype). Handles non-F16 sources via to_float trait.
+    size_t read_kv_raw_f16(ggml_tensor * t, std::vector<uint8_t> & dst) const {
+        const int64_t head_dim = t->ne[0];
+        const int64_t n_kv     = t->ne[1];
+        const int64_t n_valid  = t->ne[2];
+        const size_t  n_elem   = (size_t) head_dim * n_kv * n_valid;
+        const size_t  out_bytes = n_elem * sizeof(uint16_t);
+        if (t->type == GGML_TYPE_F16) {
+            dst.resize(out_bytes);
+            ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+            return out_bytes;
+        }
+        std::vector<uint8_t> raw(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+        dst.resize(out_bytes);
+        uint16_t * out = (uint16_t *) dst.data();
+        switch (t->type) {
+            case GGML_TYPE_F32: {
+                const float * src = (const float *) raw.data();
+                for (size_t i = 0; i < n_elem; ++i) out[i] = ggml_fp32_to_fp16(src[i]);
+                return out_bytes;
+            }
+            default: {
+                const auto * tr = ggml_get_type_traits(t->type);
+                GGML_ASSERT(tr && tr->to_float);
+                std::vector<float> tmp(n_elem);
+                tr->to_float(raw.data(), tmp.data(), n_elem);
+                for (size_t i = 0; i < n_elem; ++i) out[i] = ggml_fp32_to_fp16(tmp[i]);
+                return out_bytes;
+            }
+        }
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto * ctx_dft = params.ctx_dft;
+        resolve_dr_tensors();
+
+        // Re-uploaded mask is constant within an iter for a given valid_kv.
+        // Each drafter call uses the same anchor position, so all k+1 calls
+        // share the same mask. Upload once per seq's drafting.
+        for (llama_seq_id sid = 0; sid < (llama_seq_id) n_seq; ++sid) {
+            auto & dp = dparams[sid];
+            if (!dp.drafting) continue;
+
+            // Read backbone's K/V views. The tensor's ne[2] reflects the cache
+            // size at the LAST graph build (verify decode), which may include
+            // rejected-draft positions that the driver has since logically
+            // trimmed via memory_seq_rm. The drafter's asst_kq_mask blanks
+            // positions >= valid_kv = dp.n_past (= number of accepted+committed
+            // positions in the cache), so the rejected-draft K/V bytes in the
+            // buffer are ignored in softmax.
+            // We already synced the target's command queue inside the most
+            // recent process() call. By the time draft() runs in iter N+1,
+            // every intervening sampler/accept call has happened on the
+            // host, so the backbone's bb_K_swa/V_swa cont outputs from the
+            // prior decode are guaranteed to be drained — no second sync
+            // needed here.
+            const size_t K_swa_b  = read_kv_raw_f16(bb_K_swa,  bufK_swa );
+            const size_t V_swa_b  = read_kv_raw_f16(bb_V_swa,  bufV_swa );
+            const size_t K_full_b = read_kv_raw_f16(bb_K_full, bufK_full);
+            const size_t V_full_b = read_kv_raw_f16(bb_V_full, bufV_full);
+
+            const int64_t valid_kv = dp.n_past;
+
+            {
+                std::vector<float> mask(kv_seq_len, 0.0f);
+                for (int64_t k = valid_kv; k < kv_seq_len; ++k) mask[k] = -INFINITY;
+                ggml_backend_tensor_set(dr_kq_mask, mask.data(), 0, mask.size() * sizeof(float));
+            }
+
+            const llama_pos anchor_pos = (llama_pos)(dp.n_past - 1);
+            const float embd_scale = std::sqrt((float) n_embd_bb);
+
+            // Per-iter scratch (reused across the warmup + n_max real steps).
+            std::vector<float> h_seed = pending_h[sid];
+            llama_token tok_in = pending_t[sid];
+            std::vector<float> embd_row;
+            // K/V is constant across all chained steps in this iter; upload
+            // once via kv_raw, then use the h-only fast path for every
+            // subsequent step to skip a 4-buffer host->GPU re-upload.
+            bool kv_uploaded = false;
+
+            // Reused across warmup + n_max real steps. We rewrite the single
+            // slot in-place instead of init/free'ing per step.
+            llama_batch b = llama_batch_init(1, 0, 1);
+            b.n_tokens    = 1;
+            b.pos[0]      = anchor_pos;
+            b.n_seq_id[0] = 1;
+            b.seq_id[0][0]= 0;
+            b.logits[0]   = 1;
+
+            // Cache values that are constant across the warmup + n_max
+            // chain steps. llama_get_graph_tensor is a string-keyed map
+            // lookup and llama_vocab_n_tokens hits a vtable; doing them
+            // n_max+1 times per iter is wasteful.
+            ggml_tensor * dr_h_cached = llama_get_graph_tensor(ctx_dft, "asst_h_pre_norm");
+            const int n_vocab_cached  = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+
+            auto run_drafter_step = [&](llama_token & out_tok) -> bool {
+                if (!read_tok_embd_row_f32(tok_in, embd_row)) return false;
+                for (float & x : embd_row) x *= embd_scale;
+                int rc;
+                if (!kv_uploaded) {
+                    rc = llama_set_assistant_inputs_kv_raw(ctx_dft,
+                        h_seed.data(), embd_row.data(),
+                        bufK_swa.data(),  K_swa_b,
+                        bufV_swa.data(),  V_swa_b,
+                        bufK_full.data(), K_full_b,
+                        bufV_full.data(), V_full_b,
+                        n_embd_bb, /*n_tokens=*/ 1);
+                    kv_uploaded = true;
+                } else {
+                    rc = llama_set_assistant_inputs_h_only(ctx_dft,
+                        h_seed.data(), embd_row.data(),
+                        n_embd_bb, /*n_tokens=*/ 1);
+                }
+                if (rc != 0) return false;
+
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, -1, -1);
+
+                b.token[0] = tok_in;
+                int dret = llama_decode(ctx_dft, b);
+                if (dret != 0) return false;
+
+                const float * logits = llama_get_logits_ith(ctx_dft, 0);
+                if (logits == nullptr) return false;
+
+                if (dr_h_cached != nullptr && (int64_t) h_seed.size() == ggml_nelements(dr_h_cached)) {
+                    ggml_backend_tensor_get(dr_h_cached, h_seed.data(), 0, h_seed.size() * sizeof(float));
+                }
+
+                int best = 0;
+                float best_v = logits[0];
+                for (int v = 1; v < n_vocab_cached; ++v) {
+                    if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+                }
+                out_tok = (llama_token) best;
+                return true;
+            };
+
+            // (1) Warmup step: predicts the bonus position (discarded). What
+            // we keep is the drafter's h_pre_norm output (= drafter's
+            // estimate of h at anchor+1, where bonus will sit).
+            {
+                llama_token discard = 0;
+                if (!run_drafter_step(discard)) {
+                    // failed: skip this seq's drafts
+                    llama_batch_free(b);
+                    continue;
+                }
+            }
+
+            // (2) Real chain: feed dp.id_last (= bonus token) as the new
+            // input token; chained h_seed is drafter's est of h@anchor+1.
+            tok_in = dp.id_last;
+
+            auto & result = *dp.result;
+            const int n_max = (dp.n_max > 0) ? std::min<int>(params.n_max, dp.n_max) : params.n_max;
+            for (int step = 0; step < n_max; ++step) {
+                llama_token d = 0;
+                if (!run_drafter_step(d)) break;
+                result.push_back(d);
+                tok_in = d;
+            }
+
+            if ((int) result.size() < params.n_min) {
+                result.clear();
+            }
+
+            llama_batch_free(b);
+        }
+    }
+
+    bool need_embd() const override { return false; }
+    bool need_embd_pre_norm() const override { return false; }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -1171,16 +1631,17 @@ const char * common_speculative_all_types_str() {
 
 std::string common_speculative_type_to_str(common_speculative_type type) {
     switch (type) {
-        case COMMON_SPECULATIVE_TYPE_NONE:          return "none";
-        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:  return "draft-simple";
-        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:  return "draft-eagle3";
-        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
-        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
-        default:                                    return "unknown";
+        case COMMON_SPECULATIVE_TYPE_NONE:                return "none";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:        return "draft-simple";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:        return "draft-eagle3";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:           return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST: return "draft-gemma4-assist";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:        return "ngram-simple";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:         return "ngram-map-k";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:       return "ngram-map-k4v";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:           return "ngram-mod";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:         return "ngram-cache";
+        default:                                          return "unknown";
     }
 }
 
@@ -1232,6 +1693,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_simple = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE));
         bool has_draft_eagle3 = false; // TODO PR-18039: if params.speculative.eagle3
         bool has_mtp = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) && params.draft.ctx_dft != nullptr;
+        bool has_gemma4_assist =
+            (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST)) && params.draft.ctx_dft != nullptr;
 
         bool has_ngram_cache   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
         bool has_ngram_simple  = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE));
@@ -1240,7 +1703,22 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 9);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 10);
+
+        // Auto-detect: if the user passed --model-draft <X> without choosing a
+        // --spec-type, and X is a Gemma 4 Assistant model, pick the specialised
+        // impl. This makes `llama-cli -m bb.gguf --model-draft assistant.gguf`
+        // Just Work without requiring `--spec-type draft-gemma4-assist`.
+        if (has_draft_model_path && params.draft.ctx_dft != nullptr && !has_gemma4_assist) {
+            char arch[64] = {};
+            llama_model_meta_val_str(llama_get_model(params.draft.ctx_dft),
+                                     "general.architecture", arch, sizeof(arch));
+            if (std::string(arch) == "gemma4-assistant") {
+                LOG_INF("%s: draft model arch is 'gemma4-assistant' - auto-selecting "
+                        "speculative type 'draft-gemma4-assist'\n", __func__);
+                has_gemma4_assist = true;
+            }
+        }
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -1266,7 +1744,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 LOG_WRN("%s: draft model is not specified - cannot use 'draft' type\n", __func__);
                 has_draft_simple = false;
             }
-        } else if (has_draft_model_path && !has_mtp && !has_draft_eagle3) {
+        } else if (has_draft_model_path && !has_mtp && !has_draft_eagle3 && !has_gemma4_assist) {
             LOG_WRN("%s: draft model is specified but 'draft' speculative type is not explicitly enabled - enabling it\n", __func__);
             has_draft_simple = true;
         }
@@ -1279,6 +1757,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_mtp) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, params));
+        }
+        if (has_gemma4_assist) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST, params));
         }
     }
 
@@ -1299,6 +1780,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
                 impls.push_back(std::make_unique<common_speculative_state_draft_mtp>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST: {
+                impls.push_back(std::make_unique<common_speculative_state_draft_gemma4_assist>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

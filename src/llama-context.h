@@ -51,6 +51,11 @@ struct llama_assistant_inputs {
     size_t V_swa_valid_bytes  = 0;
     size_t K_full_valid_bytes = 0;
     size_t V_full_valid_bytes = 0;
+    // Set true whenever a K/V upload is needed (first call in an iter, or
+    // any time K/V changes). Cleared after the graph input uploads to GPU.
+    // Lets chained drafter steps in an MTP iter skip re-uploading constant
+    // backbone K/V — only h_backbone / tok_embd_in vary per step.
+    bool   kv_dirty = false;
 
     // Backbone token-embedding table, supplied once via
     // llama_assistant_set_backbone_tok_embd(). Required by the fused-chain

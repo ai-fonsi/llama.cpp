@@ -185,6 +185,21 @@ int main(int argc, char ** argv) {
     int  n_predict = 32;
     int  n_draft   = 4;     // assistant steps per iteration
     bool no_mtp    = false; // baseline: greedy backbone-only loop (no drafter, no state capture)
+    std::string ctk_str = "f16"; // backbone K-cache type
+    std::string ctv_str = "f16"; // backbone V-cache type
+
+    auto parse_cache_type = [](const std::string & s) -> ggml_type {
+        if (s == "f32")    return GGML_TYPE_F32;
+        if (s == "f16")    return GGML_TYPE_F16;
+        if (s == "bf16")   return GGML_TYPE_BF16;
+        if (s == "q8_0")   return GGML_TYPE_Q8_0;
+        if (s == "q5_0")   return GGML_TYPE_Q5_0;
+        if (s == "q5_1")   return GGML_TYPE_Q5_1;
+        if (s == "q4_0")   return GGML_TYPE_Q4_0;
+        if (s == "q4_1")   return GGML_TYPE_Q4_1;
+        fprintf(stderr, "unknown cache type: %s\n", s.c_str());
+        return GGML_TYPE_F16;
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -193,8 +208,12 @@ int main(int argc, char ** argv) {
         else if (a == "-p"       && i + 1 < argc) prompt         = argv[++i];
         else if (a == "-n"       && i + 1 < argc) n_predict      = std::atoi(argv[++i]);
         else if (a == "-k"       && i + 1 < argc) n_draft        = std::atoi(argv[++i]);
+        else if (a == "-ctk"     && i + 1 < argc) ctk_str        = argv[++i];
+        else if (a == "-ctv"     && i + 1 < argc) ctv_str        = argv[++i];
         else if (a == "--no-mtp")                  no_mtp         = true;
     }
+    const ggml_type ctk = parse_cache_type(ctk_str);
+    const ggml_type ctv = parse_cache_type(ctv_str);
     if (backbone_path.empty() || (!no_mtp && assistant_path.empty())) {
         fprintf(stderr,
             "usage: %s -mb <backbone.gguf> -md <assistant.gguf> [-p \"prompt\"] [-n N] [-k DRAFT]\n"
@@ -251,10 +270,12 @@ int main(int argc, char ** argv) {
     // batches of at most n_draft + 1 (small - 2..5), but the prompt is one
     // large ubatch. Keep n_batch == n_ctx so prefill fits; use a smaller
     // n_ubatch so steady-state decodes can pick smaller-batch Metal kernels
-    // (Q4 GEMM scales poorly with batch on M2 Max).
+    // (Q4_K GEMM scales poorly with batch on M2 Max).
     cparams.n_batch   = n_ctx;
     cparams.n_ubatch  = std::max(n_draft + 1, 32);
     cparams.no_perf   = true;
+    cparams.type_k    = ctk; // backbone K cache dtype
+    cparams.type_v    = ctv; // backbone V cache dtype
 
     llama_context * ctx_bb = llama_init_from_model(model_bb, cparams);
     if (!ctx_bb) { fprintf(stderr, "ctx_bb init failed\n"); return 1; }
@@ -504,9 +525,10 @@ int main(int argc, char ** argv) {
         // Bonus = backbone's prediction at row n_accept (pred for pos_bb+n_accept+1).
         llama_token bonus = argmax_logits(llama_get_logits_ith(ctx_bb, n_accept), n_vocab);
 
-        // (3) Emit: last_id_pending (already printed previously, just counted)
-        //     + accepted drafts + bonus.
-        stats.total_emitted++;
+        // (3) Emit: accepted drafts + bonus. (last_id_pending was already
+        // printed at the previous iter's end as that iter's bonus, or as
+        // the initial seed before the loop — don't count it here, otherwise
+        // the loop terminates too early and tokens/sec is inflated by ~2x.)
         bool stop = false;
         for (int j = 0; j < n_accept && stats.total_emitted < n_predict; ++j) {
             print_tok(drafts_pending[j]);

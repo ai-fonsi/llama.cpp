@@ -1108,6 +1108,19 @@ extern "C" {
             int64_t backbone_hidden,
             int64_t n_tokens);
 
+    // Chain-step variant of llama_set_assistant_inputs_kv_raw: skips re-
+    // uploading the backbone K/V (which is constant across all chained
+    // drafter steps inside one MTP iter) and updates only the per-step
+    // varying inputs h_backbone and tok_embd_in. Requires that a prior
+    // llama_set_assistant_inputs[_kv_raw] call has already primed the K/V
+    // staging buffers. [EXPERIMENTAL]
+    LLAMA_API int32_t llama_set_assistant_inputs_h_only(
+            struct llama_context * ctx,
+            const float * h_backbone,
+            const float * tok_embd_in,
+            int64_t backbone_hidden,
+            int64_t n_tokens);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

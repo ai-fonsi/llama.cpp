@@ -64,6 +64,7 @@ void llama_model_gemma4_assistant::load_arch_hparams(llama_model_loader & ml) {
     switch (hparams.backbone_hidden_size) {
         case 2048: type = LLM_TYPE_E2B; break;
         case 2560: type = LLM_TYPE_E4B; break;
+        case 5376: type = LLM_TYPE_31B; break;
         default:   type = LLM_TYPE_UNKNOWN;
     }
 }

@@ -123,10 +123,16 @@ void llm_graph_input_gemma4_assistant::set_input(const llama_ubatch * /*ubatch*/
 
     copy_f32(t_h_backbone,  state->h_backbone);
     copy_f32(t_tok_embd_in, state->tok_embd_in);
-    copy_kv (t_K_swa,       state->K_swa,  state->K_swa_valid_bytes);
-    copy_kv (t_V_swa,       state->V_swa,  state->V_swa_valid_bytes);
-    copy_kv (t_K_full,      state->K_full, state->K_full_valid_bytes);
-    copy_kv (t_V_full,      state->V_full, state->V_full_valid_bytes);
+    // K/V buffers are constant across chained drafter steps in one MTP iter.
+    // Only re-upload to GPU when the host caller flags them as dirty (first
+    // step of an iter, or any time the backbone snapshot changes).
+    if (state->kv_dirty) {
+        copy_kv (t_K_swa,       state->K_swa,  state->K_swa_valid_bytes);
+        copy_kv (t_V_swa,       state->V_swa,  state->V_swa_valid_bytes);
+        copy_kv (t_K_full,      state->K_full, state->K_full_valid_bytes);
+        copy_kv (t_V_full,      state->V_full, state->V_full_valid_bytes);
+        const_cast<llama_assistant_inputs *>(state)->kv_dirty = false;
+    }
 
     // One-shot upload of the backbone tok_embd table for chained drafter steps.
     // The dirty flag is mutated through the const pointer (the underlying

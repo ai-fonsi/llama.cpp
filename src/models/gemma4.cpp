@@ -237,9 +237,18 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
             cb(Kcur, "Kcur_pos", il);
 
+            // Bracket build_attn so we can locate the cpy_k/cpy_v set_rows
+            // nodes it inserts into the graph for THIS layer. They share a
+            // backing buffer with our K/V capture's get_k/get_v views, so
+            // without an explicit graph dependency the capture's cont op may
+            // be scheduled BEFORE the cpy_k writes commit, yielding a stale
+            // (one-decode-behind) snapshot. We fix that below by linking the
+            // cont's spare src slot to the cpy_k/cpy_v node.
+            const int n_nodes_before_attn = ggml_graph_n_nodes(gf);
             cur = build_attn(inp_attn, model.layers[il].wo,
                     nullptr, model.layers[il].wo_s, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                     hparams.f_attention_scale, il);
+            const int n_nodes_after_attn = ggml_graph_n_nodes(gf);
 
             // Stash the cache views for the LAST KV-owning layer of each attention
             // type, so a paired drafter (gemma4-assistant) can read them after this
@@ -261,8 +270,63 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                 const auto * mctx_iswa = inp_attn->mctx;
                 const llama_kv_cache_context * mctx_layer =
                     hparams.is_swa(il) ? mctx_iswa->get_swa() : mctx_iswa->get_base();
-                ggml_tensor * k_hist = ggml_cont(ctx0, mctx_layer->get_k(ctx0, il));
-                ggml_tensor * v_hist = ggml_cont(ctx0, mctx_layer->get_v(ctx0, il));
+                ggml_tensor * k_view = mctx_layer->get_k(ctx0, il);
+                ggml_tensor * v_view = mctx_layer->get_v(ctx0, il);
+
+                // ggml_cont here forces the cache read into a separate buffer
+                // and is also where we attach the phantom cpy_k/cpy_v dep
+                // below. Keep this cont visible so quantized-cache unrotation
+                // chains correctly off of it.
+                ggml_tensor * k_cont = ggml_cont(ctx0, k_view);
+                ggml_tensor * v_cont = ggml_cont(ctx0, v_view);
+
+                // Quantized KV caches (e.g. -ctk q8_0) store a Hadamard-rotated
+                // K/V (see llama-kv-cache.cpp attn_rot_k/v). The drafter has no
+                // Q-side rotation matching this, so we must unrotate K/V here
+                // before exposing them. Hadamard with 1/sqrt(n) scaling is its
+                // own inverse, so a second mul_mat by k_rot/v_rot undoes it.
+                ggml_tensor * k_rot = hparams.is_swa(il) ? inp_attn->self_k_rot_swa : inp_attn->self_k_rot;
+                ggml_tensor * v_rot = hparams.is_swa(il) ? inp_attn->self_v_rot_swa : inp_attn->self_v_rot;
+                auto apply_unrot = [&](ggml_tensor * c, ggml_tensor * rot) -> ggml_tensor * {
+                    const int64_t n_rot = rot->ne[0];
+                    GGML_ASSERT(ggml_nelements(c) % n_rot == 0);
+                    // Cast to F32 first: rot is F32 and Metal has no mul_mat
+                    // kernel for F32 x quantized (Q8/etc) cache types.
+                    ggml_tensor * f = (c->type == GGML_TYPE_F32) ? c : ggml_cast(ctx0, c, GGML_TYPE_F32);
+                    ggml_tensor * r = ggml_reshape_2d(ctx0, f, n_rot, ggml_nelements(f)/n_rot);
+                    r = ggml_mul_mat(ctx0, rot, r);
+                    r = ggml_reshape_4d(ctx0, r, c->ne[0], c->ne[1], c->ne[2], c->ne[3]);
+                    return r;
+                };
+                ggml_tensor * k_hist = (k_rot != nullptr) ? apply_unrot(k_cont, k_rot) : k_cont;
+                ggml_tensor * v_hist = (v_rot != nullptr) ? apply_unrot(v_cont, v_rot) : v_cont;
+
+                // Find the cpy_k / cpy_v set_rows nodes that build_attn just
+                // emitted for this layer. They are the only GGML_OP_SET_ROWS
+                // nodes in [n_nodes_before_attn, n_nodes_after_attn) whose
+                // ultimate view_src is the K/V storage tensor we're reading.
+                // ggml_new_tensor_impl collapses view chains, so a single
+                // pointer compare suffices.
+                ggml_tensor * cpy_k_node = nullptr;
+                ggml_tensor * cpy_v_node = nullptr;
+                for (int i = n_nodes_before_attn; i < n_nodes_after_attn; ++i) {
+                    ggml_tensor * node = ggml_graph_node(gf, i);
+                    if (node->op != GGML_OP_SET_ROWS) continue;
+                    if (node->view_src == k_view->view_src) cpy_k_node = node;
+                    if (node->view_src == v_view->view_src) cpy_v_node = node;
+                }
+
+                // Phantom src dependency: ggml_visit_parents_graph walks all
+                // GGML_MAX_SRC slots, so wiring src[1] enforces "cpy_k before
+                // cont" in the topological order even though the buffer
+                // aliasing isn't otherwise visible to ggml. ggml_cont uses
+                // only src[0], so src[1] is free for this dep. Attach to the
+                // inner cont (the actual cache read), not to k_hist - with
+                // quantized-cache unrotation, k_hist may be a reshape view
+                // over a mul_mat output that no longer reads from the cache.
+                if (cpy_k_node) k_cont->src[1] = cpy_k_node;
+                if (cpy_v_node) v_cont->src[1] = cpy_v_node;
+
                 if (hparams.is_swa(il)) {
                     res->t_last_K_swa = k_hist;
                     res->t_last_V_swa = v_hist;

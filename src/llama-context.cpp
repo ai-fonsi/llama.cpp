@@ -3668,6 +3668,7 @@ int32_t llama_set_assistant_inputs(
     state->V_swa_valid_bytes  = state->V_swa.size();
     state->K_full_valid_bytes = state->K_full.size();
     state->V_full_valid_bytes = state->V_full.size();
+    state->kv_dirty = true;
 
     state->ready = true;
     return 0;
@@ -3734,8 +3735,41 @@ int32_t llama_set_assistant_inputs_kv_raw(
     state->V_swa_valid_bytes  = V_swa_bytes;
     state->K_full_valid_bytes = K_full_bytes;
     state->V_full_valid_bytes = V_full_bytes;
+    state->kv_dirty = true;
 
     state->ready = true;
+    return 0;
+}
+
+// Chain-step companion to llama_set_assistant_inputs_kv_raw: updates only
+// the per-step varying inputs (h_backbone, tok_embd_in). K/V are left
+// untouched on the host side AND kv_dirty stays clear, so the next graph
+// run reuses the previously-uploaded K/V tensors on GPU. Call this for
+// every step in an MTP chain after the first.
+int32_t llama_set_assistant_inputs_h_only(
+        llama_context * ctx,
+        const float * h_backbone,
+        const float * tok_embd_in,
+        int64_t backbone_hidden,
+        int64_t n_tokens) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+
+    auto * state = ctx->get_asst_inputs();
+    // The h-only path is only valid once a full kv_raw upload has primed the
+    // K/V staging buffers. Reject if no prior upload has happened.
+    if (!state->ready) {
+        return -2;
+    }
+
+    state->backbone_hidden = backbone_hidden;
+    state->n_tokens        = n_tokens;
+
+    const int64_t want_h_size = backbone_hidden * n_tokens;
+    state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);
+    state->tok_embd_in.assign(tok_embd_in, tok_embd_in + want_h_size);
+
     return 0;
 }
 
