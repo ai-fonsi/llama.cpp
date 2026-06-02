@@ -1166,6 +1166,142 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     return data;
 }
 
+// ---------------------------------------------------------------------------
+// Schema-constrained Gemma-4 tool-call arguments
+//
+// The Gemma-4 tool-call dict (`{key:value,...}`, bare keys, <|"|>-quoted
+// strings) is normally left unconstrained: the grammar accepts any key and any
+// value type, so the model must *sample* every key name and structural
+// character. These helpers derive a GBNF expression from the tool's JSON Schema
+// instead, so the key names, the `{`/`:`/`,`/`}` structure and the string
+// delimiters become grammar-*forced* (hence fast-forwardable). They're wired in
+// via `p.gbnf(generic_dict_parser, schema_grammar)`, which keeps the existing
+// generic parser (`gemma4_to_json`) for extraction and swaps only the sampling
+// grammar — so no parser change is needed.
+//
+// Required properties are emitted first, in schema order (which the caller
+// controls); optional properties follow as an order-preserving optional tail.
+// Types not specialized below fall back to the generic `gemma4-value`.
+
+static std::string gemma4_gbnf_literal(const std::string & s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+        }
+        out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+static std::string gemma4_schema_object_rule(const nlohmann::ordered_json & schema);
+
+// GBNF for a single property value, in gemma4 surface syntax.
+static std::string gemma4_schema_value_rule(const nlohmann::ordered_json & s) {
+    // Enum: a fixed choice of literal values (strings are <|"|>-quoted).
+    if (s.contains("enum") && s.at("enum").is_array() && !s.at("enum").empty()) {
+        std::vector<std::string> alts;
+        for (const auto & v : s.at("enum")) {
+            if (v.is_string()) {
+                alts.push_back("\"<|\\\"|>\" " + gemma4_gbnf_literal(v.get<std::string>()) + " \"<|\\\"|>\"");
+            } else {
+                alts.push_back(gemma4_gbnf_literal(v.dump()));
+            }
+        }
+        return "(" + string_join(alts, " | ") + ")";
+    }
+    // Resolve the (possibly nullable) JSON type.
+    std::string type;
+    if (s.contains("type")) {
+        const auto & t = s.at("type");
+        if (t.is_string()) {
+            type = t.get<std::string>();
+        } else if (t.is_array()) {
+            for (const auto & tt : t) {
+                if (tt.is_string() && tt.get<std::string>() != "null") {
+                    type = tt.get<std::string>();
+                    break;
+                }
+            }
+        }
+    }
+    if (type == "string")  { return "gemma4-string"; }
+    if (type == "boolean") { return "gemma4-bool"; }
+    if (type == "integer" || type == "number") { return "gemma4-number"; }
+    if (type == "null")    { return "gemma4-null"; }
+    if (type == "object" && s.contains("properties")) { return gemma4_schema_object_rule(s); }
+    // arrays / untyped / anyOf / $ref / etc. -> generic value (still valid gemma4)
+    return "gemma4-value";
+}
+
+// GBNF expression constraining a gemma4 dict to an object schema.
+static std::string gemma4_schema_object_rule(const nlohmann::ordered_json & schema) {
+    if (!schema.contains("properties") || !schema.at("properties").is_object()
+            || schema.at("properties").empty()) {
+        return "gemma4-dict"; // nothing to constrain -> generic
+    }
+
+    auto is_required = [&](const std::string & key) {
+        if (!schema.contains("required") || !schema.at("required").is_array()) {
+            return false;
+        }
+        for (const auto & r : schema.at("required")) {
+            if (r.is_string() && r.get<std::string>() == key) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<std::string> req_kv;
+    std::vector<std::string> opt_kv;
+    for (auto it = schema.at("properties").begin(); it != schema.at("properties").end(); ++it) {
+        // Bare key + ":" + typed value, emitted compactly (no surrounding space:
+        // the model writes these without whitespace, and dropping the optional
+        // space lets the whole key name be grammar-forced).
+        std::string kv = gemma4_gbnf_literal(it.key()) + " \":\" " + gemma4_schema_value_rule(it.value());
+        if (is_required(it.key())) {
+            req_kv.push_back(kv);
+        } else {
+            opt_kv.push_back(kv);
+        }
+    }
+
+    std::string rule = "\"{\" ";
+    for (size_t i = 0; i < req_kv.size(); ++i) {
+        if (i > 0) {
+            rule += " \",\" ";
+        }
+        rule += req_kv[i];
+    }
+
+    if (!opt_kv.empty()) {
+        if (!req_kv.empty()) {
+            // A required key always precedes every optional, so each optional
+            // just needs a leading comma and is independently present-or-absent.
+            for (const auto & kv : opt_kv) {
+                rule += " ( \",\" " + kv + " )?";
+            }
+        } else {
+            // No required keys: the dict may be empty or start at any optional
+            // (the first emitted key carries no leading comma).
+            std::vector<std::string> starts;
+            for (size_t i = 0; i < opt_kv.size(); ++i) {
+                std::string s = opt_kv[i];
+                for (size_t j = i + 1; j < opt_kv.size(); ++j) {
+                    s += " ( \",\" " + opt_kv[j] + " )?";
+                }
+                starts.push_back(s);
+            }
+            rule += " ( " + string_join(starts, " | ") + " )?";
+        }
+    }
+
+    rule += " \"}\"";
+    return rule;
+}
+
 static common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
                                                          const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -1270,12 +1406,28 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
             foreach_function(inputs.tools, [&](const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
-                // TODO @aldehir : need to extend json-schema-to-grammar to produce more than JSON rules
-                // const auto & params   = function.at("parameters");
+
+                // Schema-constrained args (jump-forward friendly): derive a GBNF
+                // expression from the tool's parameter schema so key names and
+                // structure are grammar-forced. Parsing still uses the generic
+                // gemma4-dict via p.gbnf, so gemma4_to_json is unchanged. On by
+                // default; set LLAMA_GEMMA4_SCHEMA_ARGS=0 to fall back to the
+                // generic free-key dict.
+                common_peg_parser args = [&]() {
+                    const char * disable = std::getenv("LLAMA_GEMMA4_SCHEMA_ARGS");
+                    const bool enabled = !(disable && std::string(disable) == "0");
+                    if (enabled && function.contains("parameters")) {
+                        const auto & params = function.at("parameters");
+                        if (params.is_object() && params.contains("properties")) {
+                            return p.gbnf(p.ref("gemma4-dict"), gemma4_schema_object_rule(params));
+                        }
+                    }
+                    return p.ref("gemma4-dict");
+                }();
 
                 tool_choice |= p.rule("tool-" + name, p.tool(p.sequence({
                     p.tool_open(p.tool_name(p.literal(name)) + p.peek(p.literal("{"))),
-                    p.tool_args(p.ref("gemma4-dict")),
+                    p.tool_args(args),
                 })));
             });
 
