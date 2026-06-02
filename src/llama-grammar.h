@@ -180,6 +180,14 @@ void llama_grammar_apply_impl(
         const struct llama_grammar & grammar,
             llama_token_data_array * cur_p);
 
+// Compute the maximal run of characters that the grammar forces next from its
+// current state (a "jump-forward" continuation), as a UTF-8 string. Empty if
+// the next character is a genuine choice, if a lazy trigger hasn't fired, or if
+// end-of-generation is allowed here. Non-mutating (works on a clone).
+std::string llama_grammar_forced_string(
+        const struct llama_grammar & grammar,
+                            size_t   max_chars);
+
 void llama_grammar_accept_impl(
               struct llama_grammar & grammar,
                        llama_token   token);

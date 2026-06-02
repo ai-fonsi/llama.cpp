@@ -2617,6 +2617,29 @@ struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, nullptr, 0, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
 }
 
+int32_t llama_sampler_grammar_forced_string(
+        const struct llama_sampler * smpl,
+                            char   * buf,
+                            size_t   buf_size) {
+    // Only meaningful for grammar samplers; anything else has no forced run.
+    if (smpl == nullptr || smpl->iface != &llama_sampler_grammar_i) {
+        return 0;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    if (ctx->grammar == nullptr) {
+        return 0;
+    }
+
+    // Cap the walk at the buffer size (UTF-8: at most buf_size bytes anyway).
+    const std::string forced = llama_grammar_forced_string(*ctx->grammar, buf_size);
+    if (buf != nullptr && buf_size > 0) {
+        const size_t n = std::min(forced.size(), buf_size);
+        memcpy(buf, forced.data(), n);
+        return (int32_t) n;
+    }
+    return (int32_t) forced.size();
+}
+
 // penalties
 
 struct llama_sampler_penalties {

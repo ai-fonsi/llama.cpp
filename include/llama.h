@@ -1491,6 +1491,18 @@ extern "C" {
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
 
+    /// @details Compute the maximal run of characters the grammar sampler forces
+    /// next from its current state ("jump-forward" decoding): a UTF-8 string of
+    /// the characters every parse stack agrees must come next. Empty when the
+    /// next character is a genuine choice, a lazy trigger hasn't fired yet, or
+    /// end-of-generation is allowed. Non-mutating. Returns 0 for non-grammar
+    /// samplers. Writes up to @p buf_size bytes into @p buf (not NUL-terminated)
+    /// and returns the number of bytes written.
+    LLAMA_API int32_t llama_sampler_grammar_forced_string(
+            const struct llama_sampler * smpl,
+                                  char * buf,
+                                size_t   buf_size);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(

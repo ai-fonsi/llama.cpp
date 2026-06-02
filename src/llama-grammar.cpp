@@ -1379,6 +1379,118 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     }
 }
 
+// Append a Unicode code point to a UTF-8 string.
+static void llama_grammar_append_utf8(uint32_t cp, std::string & out) {
+    if (cp <= 0x7F) {
+        out.push_back((char) cp);
+    } else if (cp <= 0x7FF) {
+        out.push_back((char) (0xC0 | (cp >> 6)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char) (0xE0 | (cp >> 12)));
+        out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char) (0xF0 | (cp >> 18)));
+        out.push_back((char) (0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    }
+}
+
+// Determine the single code point that EVERY current stack forces as the next
+// character, or -1 if the position is not deterministic. A position is *not*
+// forced when: the grammar is awaiting a lazy trigger; any stack is empty (so
+// end-of-generation is a legal choice — stopping is the model's call); the next
+// terminal is a character range / inverse set / "any char" / token terminal (all
+// admit more than one option); or different stacks force different characters.
+static int64_t llama_grammar_single_forced_char(const llama_grammar_stacks & stacks) {
+    if (stacks.empty()) {
+        return -1;
+    }
+
+    int64_t forced = -1;
+    for (const auto & stack : stacks) {
+        if (stack.empty()) {
+            return -1; // EOG allowed here
+        }
+        const llama_grammar_element * pos = stack.back();
+        // Only a single, specific character terminal pins the next code point.
+        if (pos->type != LLAMA_GRETYPE_CHAR) {
+            return -1;
+        }
+        // A following RNG_UPPER / CHAR_ALT element turns this CHAR into a set
+        // (e.g. `[a-z]` -> CHAR(a) RNG_UPPER(z); `[ab]` -> CHAR(a) CHAR_ALT(b)).
+        const llama_grammar_element * next = pos + 1;
+        if (next->type == LLAMA_GRETYPE_CHAR_RNG_UPPER || next->type == LLAMA_GRETYPE_CHAR_ALT) {
+            return -1;
+        }
+        const uint32_t cp = pos->value;
+        if (forced == -1) {
+            forced = (int64_t) cp;
+        } else if ((uint32_t) forced != cp) {
+            return -1; // stacks disagree -> real choice
+        }
+    }
+    return forced;
+}
+
+// Advance a *copy* of the stacks by one accepted character, using the grammar's
+// (immutable) rules. Mirrors `llama_grammar_accept` / `llama_grammar_accept_chr`
+// but never touches the live grammar, so no per-character clone is needed.
+static void llama_grammar_accept_char_stacks(
+        const llama_grammar_rules  & rules,
+        const llama_grammar_stacks & stacks,
+                          uint32_t   chr,
+              llama_grammar_stacks & out) {
+    out.clear();
+    out.reserve(stacks.size());
+    for (const auto & stack : stacks) {
+        if (stack.empty()) {
+            continue;
+        }
+        const llama_grammar_element * pos = stack.back();
+        if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
+            continue; // a token terminal can't be satisfied by a character
+        }
+        const auto match = llama_grammar_match_char(pos, chr);
+        if (match.first) {
+            llama_grammar_stack new_stack(stack.begin(), stack.end() - 1);
+            if (!llama_grammar_is_end_of_sequence(match.second)) {
+                new_stack.push_back(match.second);
+            }
+            llama_grammar_advance_stack(rules, new_stack, out);
+        }
+    }
+}
+
+std::string llama_grammar_forced_string(const struct llama_grammar & grammar, size_t max_chars) {
+    std::string out;
+    if (grammar.awaiting_trigger) {
+        return out;
+    }
+
+    // Walk forced characters on a copy of the *stacks* only — the rules are
+    // immutable, so there's no need to clone the whole grammar each call. Each
+    // iteration: if every stack forces the same next code point and stopping
+    // isn't allowed, emit it and advance the stack copy; otherwise stop.
+    llama_grammar_stacks stacks = grammar.stacks;
+    llama_grammar_stacks next;
+    while (out.size() < max_chars) {
+        const int64_t cp = llama_grammar_single_forced_char(stacks);
+        if (cp < 0) {
+            break;
+        }
+        llama_grammar_append_utf8((uint32_t) cp, out);
+        llama_grammar_accept_char_stacks(grammar.rules, stacks, (uint32_t) cp, next);
+        stacks.swap(next);
+        if (stacks.empty()) {
+            break; // dead end (shouldn't happen for a genuinely forced char)
+        }
+    }
+    return out;
+}
+
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
