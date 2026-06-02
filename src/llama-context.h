@@ -36,6 +36,16 @@ struct llama_assistant_inputs {
     int64_t kv_seq_len      = 0;
     int64_t n_tokens        = 0;
 
+    // Number of *actually used* backbone positions (= dp.n_past at the anchor).
+    // The K/V staging buffers are sized to the full kv_seq_len, but only the
+    // first `valid_kv` positions hold live data — the rest are stale/zero. The
+    // assistant graph slices K/V down to this so attention cost scales with the
+    // used context, not the allocated buffer (exactly like a normal model whose
+    // n_kv grows with the cache). 0 until the first set_assistant_inputs call;
+    // at graph-reserve time (ready == false) the graph falls back to kv_seq_len
+    // so the reserved compute buffers are sized for the worst case.
+    int64_t valid_kv        = 0;
+
     std::vector<float> h_backbone;   // [backbone_hidden * n_tokens]
     std::vector<float> tok_embd_in;  // [backbone_hidden * n_tokens]
 

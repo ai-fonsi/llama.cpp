@@ -200,6 +200,34 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     const int64_t n_kv_full     = hparams.n_head_kv(hparams.n_layer - 1); // full layer
     const int64_t kv_seq_len    = (int64_t) cparams.n_ctx;
 
+    // The sliding-window layers only ever attend within the backbone's SWA
+    // window, so their K/V (and mask) are sized to that window — not the full
+    // context — matching how the backbone's interleaved-SWA cache (get_swa())
+    // sizes its sliding sub-cache. This is where the real saving comes from:
+    // 3 of the 4 layers become context-length-independent (only the single
+    // full-attention layer scales with kv_seq_len). The formula mirrors
+    // llama_kv_cache_iswa's swa-cache sizing so the length matches the
+    // backbone's exposed `backbone_last_K_swa` exactly (the caller asserts it).
+    const int64_t swa_seq_len = GGML_PAD(
+        std::min<int64_t>(kv_seq_len, (int64_t) hparams.n_swa + cparams.n_ubatch), 256);
+
+    // Number of *actually used* backbone positions (= dp.n_past at the anchor),
+    // supplied explicitly by the caller. The attention only needs these — not
+    // the whole staging buffer — so the layers below slice K/V down to this
+    // before the mul_mat (a model doesn't get slower for allocating a big
+    // context, only for filling it; this is exactly how a normal model's n_kv
+    // grows with the cache). At graph-reserve time the state isn't ready yet,
+    // so fall back to the full buffer length so the reserved compute buffers
+    // are sized for the worst case. The assistant graph input doesn't override
+    // can_reuse (base returns false), so the graph is rebuilt every decode and
+    // this is re-evaluated with the live position count each time.
+    int64_t valid_kv = kv_seq_len;
+    if (params.asst_inputs != nullptr && params.asst_inputs->ready &&
+            params.asst_inputs->valid_kv > 0) {
+        valid_kv = params.asst_inputs->valid_kv;
+    }
+    valid_kv = std::max<int64_t>(1, std::min<int64_t>(valid_kv, kv_seq_len));
+
     asst_inp->t_h_backbone = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, backbone_hidden, n_tokens);
     ggml_set_input(asst_inp->t_h_backbone);
     ggml_set_name(asst_inp->t_h_backbone, "asst_h_backbone");
@@ -218,16 +246,17 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     // accepts mixed F16/F32 (Q stays F32) so the attention math is unchanged.
     // This lets the host-side speculative loop skip the F16->F32 dequant and
     // halves bus traffic vs uploading F32 K/V.
-    auto make_kv = [&](const char * name, int64_t head_dim, int64_t n_kv) {
-        ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, head_dim, n_kv, kv_seq_len);
+    auto make_kv = [&](const char * name, int64_t head_dim, int64_t n_kv, int64_t seq_len) {
+        ggml_tensor * t = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, head_dim, n_kv, seq_len);
         ggml_set_input(t);
         ggml_set_name(t, name);
         return t;
     };
-    asst_inp->t_K_swa  = make_kv("asst_kv_K_swa",  head_dim_swa,  n_kv_swa);
-    asst_inp->t_V_swa  = make_kv("asst_kv_V_swa",  head_dim_swa,  n_kv_swa);
-    asst_inp->t_K_full = make_kv("asst_kv_K_full", head_dim_full, n_kv_full);
-    asst_inp->t_V_full = make_kv("asst_kv_V_full", head_dim_full, n_kv_full);
+    // Sliding K/V are window-sized; full K/V span the whole context.
+    asst_inp->t_K_swa  = make_kv("asst_kv_K_swa",  head_dim_swa,  n_kv_swa,  swa_seq_len);
+    asst_inp->t_V_swa  = make_kv("asst_kv_V_swa",  head_dim_swa,  n_kv_swa,  swa_seq_len);
+    asst_inp->t_K_full = make_kv("asst_kv_K_full", head_dim_full, n_kv_full, kv_seq_len);
+    asst_inp->t_V_full = make_kv("asst_kv_V_full", head_dim_full, n_kv_full, kv_seq_len);
 
     // Fused-chain mode: also build a graph input for the backbone's full
     // tok_embd table so chained drafter steps can compute their tok_embd_in
@@ -264,6 +293,12 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
     ggml_tensor * asst_kq_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, kv_seq_len, n_tokens, 1, 1);
     ggml_set_input(asst_kq_mask);
     ggml_set_name(asst_kq_mask, "asst_kq_mask");
+
+    // Window-sized mask for the sliding-attention layers (sized to swa_seq_len,
+    // matching their K/V). The caller blanks invalid/out-of-window positions.
+    ggml_tensor * asst_kq_mask_swa = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, swa_seq_len, n_tokens, 1, 1);
+    ggml_set_input(asst_kq_mask_swa);
+    ggml_set_name(asst_kq_mask_swa, "asst_kq_mask_swa");
 
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_set_name(inp_pos, "asst_inp_pos");
@@ -313,9 +348,50 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
                           freq_base_l, freq_scale_l, ext_factor, attn_factor, beta_fast, beta_slow);
         cb(Q, "asst_Q", il);
 
-        // K/V supplied by backbone for this layer's type
-        ggml_tensor * K = is_swa ? K_swa : K_full;
-        ggml_tensor * V = is_swa ? V_swa : V_full;
+        // K/V supplied by backbone for this layer's type, sliced down to the
+        // positions this layer actually attends over so the mul_mat cost scales
+        // with the *used* context, not the allocated staging buffer.
+        ggml_tensor * K;
+        ggml_tensor * V;
+        ggml_tensor * kq_mask_l;
+        if (!is_swa) {
+            // Full-attention layer: the full KV cache is not windowed, so buffer
+            // slot k == absolute position k and the first valid_kv slots are
+            // live. Slice to valid_kv (offset 0). This is the layer whose buffer
+            // spanned the whole n_ctx — slicing it is what makes the drafter
+            // stop getting slower as n_ctx grows.
+            K = ggml_view_3d(ctx0, K_full, K_full->ne[0], K_full->ne[1], valid_kv,
+                             K_full->nb[1], K_full->nb[2], 0);
+            V = ggml_view_3d(ctx0, V_full, V_full->ne[0], V_full->ne[1], valid_kv,
+                             V_full->nb[1], V_full->nb[2], 0);
+            // Matching mask slice. soft_max_ext requires a contiguous mask, so
+            // materialise the (strided) slice. All-0 over the live range, so
+            // it's a no-op — kept so the input tensor stays live in the graph.
+            kq_mask_l = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, asst_kq_mask, valid_kv, n_tokens,
+                             asst_kq_mask->nb[1], 0));
+        } else if (valid_kv <= swa_seq_len) {
+            // Sliding layer, window not yet rolled past the buffer: slot k ==
+            // absolute position k. This layer attends only over the last n_swa
+            // positions, so slice to that window: [valid_kv - win, valid_kv).
+            const int64_t win = std::min<int64_t>(valid_kv, hparams.n_swa);
+            const int64_t off = valid_kv - win; // >= 0
+            K = ggml_view_3d(ctx0, K_swa, K_swa->ne[0], K_swa->ne[1], win,
+                             K_swa->nb[1], K_swa->nb[2], off * K_swa->nb[2]);
+            V = ggml_view_3d(ctx0, V_swa, V_swa->ne[0], V_swa->ne[1], win,
+                             V_swa->nb[1], V_swa->nb[2], off * V_swa->nb[2]);
+            kq_mask_l = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, asst_kq_mask_swa, win, n_tokens,
+                             asst_kq_mask_swa->nb[1], off * asst_kq_mask_swa->nb[0]));
+        } else {
+            // Sliding layer, window has rolled past the buffer: the staging
+            // buffer's slot↔position mapping is the backbone's rolled layout,
+            // so don't try to re-slice it — use the whole (already small,
+            // context-independent) window buffer and let the mask do the work.
+            K = K_swa;
+            V = V_swa;
+            kq_mask_l = asst_kq_mask_swa;
+        }
 
         // Scaled dot-product attention. Layout matches the standard
         // build_attn_mha pattern so ggml's GQA broadcast (n_head must be a
@@ -334,7 +410,7 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         // already normalise Q and K, matching the backbone's f_attention_scale.
         // The mask suppresses K positions past backbone_seq_len whose K/V are
         // zero-padded (without it those positions equally dilute the softmax).
-        KQ = ggml_soft_max_ext(ctx0, KQ, asst_kq_mask, /*scale=*/ 1.0f, /*max_bias=*/ 0.0f);
+        KQ = ggml_soft_max_ext(ctx0, KQ, kq_mask_l, /*scale=*/ 1.0f, /*max_bias=*/ 0.0f);
         cb(KQ, "asst_KQ", il);
 
         // attn = V_t @ KQ. Standard pattern from build_attn_mha:

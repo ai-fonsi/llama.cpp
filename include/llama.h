@@ -1106,7 +1106,8 @@ extern "C" {
             const void * K_full, size_t K_full_bytes,
             const void * V_full, size_t V_full_bytes,
             int64_t backbone_hidden,
-            int64_t n_tokens);
+            int64_t n_tokens,
+            int64_t valid_kv);
 
     // Chain-step variant of llama_set_assistant_inputs_kv_raw: skips re-
     // uploading the backbone K/V (which is constant across all chained
@@ -1119,7 +1120,8 @@ extern "C" {
             const float * h_backbone,
             const float * tok_embd_in,
             int64_t backbone_hidden,
-            int64_t n_tokens);
+            int64_t n_tokens,
+            int64_t valid_kv);
 
     //
     // backend sampling API [EXPERIMENTAL]

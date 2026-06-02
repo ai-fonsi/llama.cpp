@@ -3710,7 +3710,8 @@ int32_t llama_set_assistant_inputs_kv_raw(
         const void * K_full, size_t K_full_bytes,
         const void * V_full, size_t V_full_bytes,
         int64_t backbone_hidden,
-        int64_t n_tokens) {
+        int64_t n_tokens,
+        int64_t valid_kv) {
     if (ctx == nullptr) {
         return -1;
     }
@@ -3718,6 +3719,7 @@ int32_t llama_set_assistant_inputs_kv_raw(
     auto * state = ctx->get_asst_inputs();
     state->backbone_hidden = backbone_hidden;
     state->n_tokens        = n_tokens;
+    state->valid_kv        = valid_kv;
 
     const int64_t want_h_size = backbone_hidden * n_tokens;
     state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);
@@ -3751,7 +3753,8 @@ int32_t llama_set_assistant_inputs_h_only(
         const float * h_backbone,
         const float * tok_embd_in,
         int64_t backbone_hidden,
-        int64_t n_tokens) {
+        int64_t n_tokens,
+        int64_t valid_kv) {
     if (ctx == nullptr) {
         return -1;
     }
@@ -3765,6 +3768,7 @@ int32_t llama_set_assistant_inputs_h_only(
 
     state->backbone_hidden = backbone_hidden;
     state->n_tokens        = n_tokens;
+    state->valid_kv        = valid_kv;
 
     const int64_t want_h_size = backbone_hidden * n_tokens;
     state->h_backbone .assign(h_backbone,  h_backbone  + want_h_size);

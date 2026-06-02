@@ -737,6 +737,10 @@ struct common_speculative_state_draft_gemma4_assist : public common_speculative_
     // cache view we upload may have fewer valid positions; the mask blanks
     // the rest in the assistant's softmax.
     int32_t kv_seq_len = 0;
+    // Length of the windowed K/V buffer the sliding-attention layers attend
+    // over (matches the assistant's `asst_kv_K_swa` third dim == the backbone's
+    // SWA sub-cache size). Much smaller than kv_seq_len for long contexts.
+    int32_t swa_seq_len = 0;
 
     // Sampler per drafting sequence (greedy top_k=1 for lossless verify).
     std::vector<common_sampler_ptr> smpls;
@@ -760,7 +764,9 @@ struct common_speculative_state_draft_gemma4_assist : public common_speculative_
     ggml_tensor * bb_K_full = nullptr, * bb_V_full = nullptr;
     ggml_tensor * bb_tok_embd = nullptr;
     // Drafter integration tensors.
-    ggml_tensor * dr_kq_mask = nullptr;
+    ggml_tensor * dr_kq_mask     = nullptr;
+    ggml_tensor * dr_kq_mask_swa = nullptr; // windowed mask for the sliding layers
+    int32_t       dr_n_swa       = 0;       // assistant sliding-window size
 
     common_speculative_state_draft_gemma4_assist(const common_params_speculative & p, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_GEMMA4_ASSIST, n_seq)
@@ -832,10 +838,17 @@ struct common_speculative_state_draft_gemma4_assist : public common_speculative_
     void resolve_dr_tensors() {
         if (dr_kq_mask) return;
         auto * ctx_dft = params.ctx_dft;
-        ggml_tensor * dr_K_swa_t = llama_get_graph_tensor(ctx_dft, "asst_kv_K_swa");
-        dr_kq_mask               = llama_get_graph_tensor(ctx_dft, "asst_kq_mask");
-        GGML_ASSERT(dr_K_swa_t && dr_kq_mask && "drafter did not expose assistant integration tensors");
-        kv_seq_len = (int32_t) dr_K_swa_t->ne[2];
+        ggml_tensor * dr_K_swa_t  = llama_get_graph_tensor(ctx_dft, "asst_kv_K_swa");
+        ggml_tensor * dr_K_full_t = llama_get_graph_tensor(ctx_dft, "asst_kv_K_full");
+        dr_kq_mask                = llama_get_graph_tensor(ctx_dft, "asst_kq_mask");
+        dr_kq_mask_swa            = llama_get_graph_tensor(ctx_dft, "asst_kq_mask_swa");
+        GGML_ASSERT(dr_K_swa_t && dr_K_full_t && dr_kq_mask && dr_kq_mask_swa &&
+                    "drafter did not expose assistant integration tensors");
+        // Full layer spans the whole context; sliding layers attend over the
+        // (much smaller) SWA window. Both lengths come straight from the graph.
+        kv_seq_len  = (int32_t) dr_K_full_t->ne[2];
+        swa_seq_len = (int32_t) dr_K_swa_t->ne[2];
+        dr_n_swa    = llama_model_n_swa(llama_get_model(ctx_dft));
     }
 
     bool process(const llama_batch & batch_in) override {
@@ -1048,14 +1061,35 @@ struct common_speculative_state_draft_gemma4_assist : public common_speculative_
             const size_t V_full_b = read_kv_raw_f16(bb_V_full, bufV_full);
 
             const int64_t valid_kv = dp.n_past;
+            const llama_pos anchor_pos = (llama_pos)(dp.n_past - 1);
 
             {
+                // Full-attention mask: blank only the invalid future slots.
                 std::vector<float> mask(kv_seq_len, 0.0f);
                 for (int64_t k = valid_kv; k < kv_seq_len; ++k) mask[k] = -INFINITY;
                 ggml_backend_tensor_set(dr_kq_mask, mask.data(), 0, mask.size() * sizeof(float));
+
+                // Sliding-window mask (sized to swa_seq_len). While the window
+                // isn't full (valid_kv <= swa_seq_len) buffer slot k == absolute
+                // position k, so we blank future slots (>= valid_kv) and slots
+                // older than the window (anchor_pos - k >= n_swa), mirroring the
+                // backbone's LLAMA_SWA_TYPE_STANDARD masking. Once the window
+                // rolls (valid_kv > swa_seq_len) the whole buffer *is* the window
+                // — leave it all valid (position-exact masking of the rolled
+                // case would need the backbone's SWA cell layout; the verify pass
+                // keeps output correct regardless).
+                std::vector<float> mask_swa(swa_seq_len, 0.0f);
+                if (valid_kv <= swa_seq_len) {
+                    for (int64_t k = 0; k < swa_seq_len; ++k) {
+                        const bool future       = k >= valid_kv;
+                        const bool out_of_window = dr_n_swa > 0 &&
+                            (anchor_pos - (llama_pos) k) >= dr_n_swa;
+                        if (future || out_of_window) mask_swa[k] = -INFINITY;
+                    }
+                }
+                ggml_backend_tensor_set(dr_kq_mask_swa, mask_swa.data(), 0, mask_swa.size() * sizeof(float));
             }
 
-            const llama_pos anchor_pos = (llama_pos)(dp.n_past - 1);
             const float embd_scale = std::sqrt((float) n_embd_bb);
 
             // Per-iter scratch (reused across the warmup + n_max real steps).
@@ -1094,12 +1128,12 @@ struct common_speculative_state_draft_gemma4_assist : public common_speculative_
                         bufV_swa.data(),  V_swa_b,
                         bufK_full.data(), K_full_b,
                         bufV_full.data(), V_full_b,
-                        n_embd_bb, /*n_tokens=*/ 1);
+                        n_embd_bb, /*n_tokens=*/ 1, /*valid_kv=*/ valid_kv);
                     kv_uploaded = true;
                 } else {
                     rc = llama_set_assistant_inputs_h_only(ctx_dft,
                         h_seed.data(), embd_row.data(),
-                        n_embd_bb, /*n_tokens=*/ 1);
+                        n_embd_bb, /*n_tokens=*/ 1, /*valid_kv=*/ valid_kv);
                 }
                 if (rc != 0) return false;
 
