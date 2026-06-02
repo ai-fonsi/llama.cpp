@@ -2547,9 +2547,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     bool use_mul_mat_f     = !ggml_is_quantized(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    // Profiling override: GGML_CUDA_MMVQ_MAX lowers (or raises) the batch size
+    // below which the per-token MMVQ kernel is used instead of the batched MMQ
+    // kernel. Set it to 1 to force batches >=2 (e.g. speculative verify) onto
+    // MMQ. Defaults to the compile-time MMVQ_MAX_BATCH_SIZE. Cached on first use.
+    static const int64_t mmvq_max_batch = []() -> int64_t {
+        const char * e = getenv("GGML_CUDA_MMVQ_MAX");
+        return e ? (int64_t) atoll(e) : (int64_t) MMVQ_MAX_BATCH_SIZE;
+    }();
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+        && src1->ne[1] <= mmvq_max_batch;
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
