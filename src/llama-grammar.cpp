@@ -1178,7 +1178,7 @@ struct llama_grammar * llama_grammar_init_impl(
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
     // then the pointers would be invalidated when the local vec_rules goes out of scope.
-    return new llama_grammar {
+    auto * result = new llama_grammar {
         vocab,
         std::move(vec_rules),
         std::move(stacks),
@@ -1190,6 +1190,10 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
     };
+    // Save the start-state stacks for in-place reset (pointers index result->rules,
+    // which were move-constructed above so the buffers — and these pointers — stay valid).
+    result->init_stacks = result->stacks;
+    return result;
 }
 
 struct llama_grammar * llama_grammar_init_impl(
@@ -1284,7 +1288,7 @@ struct llama_grammar * llama_grammar_init_impl(
     // Important: vec_rules has to be moved here, not copied, because stacks contains
     // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
     // then the pointers would be invalidated when the local vec_rules goes out of scope.
-    return new llama_grammar {
+    auto * result = new llama_grammar {
         vocab,
         std::move(vec_rules),
         std::move(stacks),
@@ -1296,6 +1300,9 @@ struct llama_grammar * llama_grammar_init_impl(
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
     };
+    // Save the start-state stacks for in-place reset (see llama_grammar_reset_impl).
+    result->init_stacks = result->stacks;
+    return result;
 }
 
 void llama_grammar_free_impl(struct llama_grammar * grammar) {
@@ -1304,6 +1311,19 @@ void llama_grammar_free_impl(struct llama_grammar * grammar) {
     }
 
     delete grammar;
+}
+
+void llama_grammar_reset_impl(struct llama_grammar & grammar) {
+    // Restore the start state without re-parsing the GBNF or reallocating rules,
+    // so all pointers into `rules` (and thus the cache keys) stay valid.
+    grammar.stacks                   = grammar.init_stacks;
+    grammar.partial_utf8             = {};
+    grammar.awaiting_trigger         = grammar.lazy;
+    grammar.trigger_buffer.clear();
+    grammar.trigger_buffer_positions.clear();
+    // NOTE: reject_cache is intentionally left intact — it depends only on the
+    // grammar's rule structure (unchanged by a reset). Keeping it is the whole
+    // point: a grammar reused across generations stays warm.
 }
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar) {
@@ -1333,6 +1353,20 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         }
     }
 
+    // Same redirection for the saved start-state stacks (used by in-place reset).
+    result->init_stacks = grammar.init_stacks;
+    for (size_t is = 0; is < result->init_stacks.size(); is++) {
+        for (size_t ie = 0; ie < result->init_stacks[is].size(); ie++) {
+            for (size_t ir0 = 0; ir0 < grammar.rules.size(); ir0++) {
+                for (size_t ir1 = 0; ir1 < grammar.rules[ir0].size(); ir1++) {
+                    if (grammar.init_stacks[is][ie] == &grammar.rules[ir0][ir1]) {
+                        result->init_stacks[is][ie] = &result->rules[ir0][ir1];
+                    }
+                }
+            }
+        }
+    }
+
     return result;
 }
 
@@ -1351,31 +1385,134 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
         }
     }
 
+    // At a UTF-8 character boundary (no *incomplete* multibyte char carried
+    // over) the valid-token set is independent of the carried partial, so it can
+    // be served from the reject cache. The boundary test is n_remain == 0 alone
+    // — `value` holds leftover codepoint bits that are unused once n_remain hits
+    // 0, so it is routinely non-zero at a real boundary and must NOT be part of
+    // the condition. Mid-multibyte-char (n_remain > 0) is rare and rejects fresh.
+    const bool at_boundary = grammar.partial_utf8.n_remain == 0;
+
+    // Memoized fast path: the valid-token set is a pure function of the parse
+    // stacks at a boundary. If this exact stack state was computed before (the
+    // common case — string/number/whitespace loops revisit the same state every
+    // token), reuse its mask and skip the whole O(vocab) grammar walk.
+    if (at_boundary) {
+        const auto it = grammar.reject_cache.find(grammar.stacks);
+        if (it != grammar.reject_cache.end()) {
+            const std::vector<bool> & valid = it->second;
+            for (size_t i = 0; i < cur_p->size; ++i) {
+                const llama_token id = cur_p->data[i].id;
+                if ((size_t) id >= valid.size() || !valid[(size_t) id]) {
+                    cur_p->data[i].logit = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+
+    // Miss: compute the valid-token set with a full grammar walk (decode every
+    // candidate, then reject) and memoize the result. The per-token decode is
+    // served from a flat cache (built once over the whole vocab) so repeated
+    // misses don't re-decode; the rare mid-multibyte-char state (n_remain > 0)
+    // decodes fresh since the cache holds only boundary decodes.
+
+    // Build the flat decode cache once, on the first boundary miss.
+    if (at_boundary && !grammar.decode_cache_built) {
+        const int32_t n_vocab = (int32_t) grammar.vocab->n_tokens();
+        grammar.decode_slots.assign((size_t) n_vocab, llama_grammar::decode_slot{});
+        grammar.decode_cp_arena.clear();
+        grammar.decode_cp_arena.reserve((size_t) n_vocab * 6); // ~avg cps + terminator
+        for (int32_t id = 0; id < n_vocab; ++id) {
+            auto & slot = grammar.decode_slots[(size_t) id];
+            if (grammar.vocab->is_eog(id)) { slot.kind = 1; continue; }
+            const std::string & piece = grammar.vocab->token_to_piece(id);
+            if (piece.empty() || piece[0] == 0) { slot.kind = 2; continue; }
+            auto dec = decode_utf8(piece, llama_partial_utf8{ 0, 0 });
+            slot.kind        = 0;
+            slot.cp_offset   = (uint32_t) grammar.decode_cp_arena.size();
+            slot.partial_val = dec.second.value;
+            slot.partial_n   = (int8_t) dec.second.n_remain;
+            // dec.first already ends in the 0 terminator the reject walk expects.
+            grammar.decode_cp_arena.insert(grammar.decode_cp_arena.end(),
+                                           dec.first.begin(), dec.first.end());
+        }
+        grammar.decode_cache_built = true;
+    }
+
+    // Only used in the off-boundary (fresh-decode) path; the cached path points
+    // candidates_grammar straight into the stable arena.
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
-    candidates_decoded.reserve(cur_p->size);
+    const bool use_arena = at_boundary && grammar.decode_cache_built;
+    if (!use_arena) {
+        candidates_decoded.reserve(cur_p->size);
+    }
 
     llama_grammar_candidates candidates_grammar;
     candidates_grammar.reserve(cur_p->size);
 
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const llama_token id      = cur_p->data[i].id;
-        const std::string & piece = grammar.vocab->token_to_piece(id);
+    // Valid-token mask we'll memoize for this stack state (boundary only). A
+    // token is valid until proven rejected: eog tokens are valid iff allow_eog,
+    // decodable tokens are tentatively valid and cleared below if rejected.
+    std::vector<bool> valid;
+    if (at_boundary) {
+        valid.assign((size_t) grammar.vocab->n_tokens(), false);
+    }
 
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token id = cur_p->data[i].id;
+
+        if (use_arena) {
+            // Fast path: index lookup into the flat arena, no decode_utf8 per token.
+            const auto & slot = grammar.decode_slots[(size_t) id];
+            if (slot.kind == 1) {            // eog
+                if (!allow_eog) {
+                    cur_p->data[i].logit = -INFINITY;
+                } else {
+                    valid[(size_t) id] = true;
+                }
+            } else if (slot.kind == 2) {     // empty / invalid
+                cur_p->data[i].logit = -INFINITY;
+            } else {                         // decodable — point at the arena
+                candidates_grammar.push_back({ i,
+                    &grammar.decode_cp_arena[slot.cp_offset],
+                    llama_partial_utf8{ slot.partial_val, slot.partial_n }, id });
+                valid[(size_t) id] = true;   // tentative; cleared below if rejected
+            }
+            continue;
+        }
+
+        const std::string & piece = grammar.vocab->token_to_piece(id);
         if (grammar.vocab->is_eog(id)) {
             if (!allow_eog) {
                 cur_p->data[i].logit = -INFINITY;
+            } else if (at_boundary) {
+                valid[(size_t) id] = true;
             }
         } else if (piece.empty() || piece[0] == 0) {
             cur_p->data[i].logit = -INFINITY;
         } else {
             candidates_decoded.push_back(decode_utf8(piece, grammar.partial_utf8));
             candidates_grammar.push_back({ i, candidates_decoded.back().first.data(), candidates_decoded.back().second, id });
+            if (at_boundary) {
+                valid[(size_t) id] = true;   // tentative; cleared below if rejected
+            }
         }
     }
 
     const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
     for (const auto & reject : rejects) {
         cur_p->data[reject.index].logit = -INFINITY;
+        if (at_boundary) {
+            valid[(size_t) reject.id] = false;
+        }
+    }
+
+    // Memoize this state's valid mask for the next time the grammar loops back
+    // to it. Bounded so a pathological many-state grammar can't grow without
+    // limit (32 KB/state); tool-call grammars use only tens of states.
+    if (at_boundary && grammar.reject_cache.size() < 1024) {
+        grammar.reject_cache.emplace(grammar.stacks, std::move(valid));
     }
 }
 

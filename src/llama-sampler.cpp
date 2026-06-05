@@ -2471,18 +2471,10 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
         return;
     }
 
-    std::vector<const char *>  trigger_patterns_c;
-    trigger_patterns_c.reserve(ctx->grammar->trigger_patterns.size());
-    for (auto & trigger_pattern : ctx->grammar->trigger_patterns) {
-        trigger_patterns_c.push_back(trigger_pattern.pattern.c_str());
-    }
-
-    auto * grammar_new = llama_grammar_init_impl(ctx->grammar->vocab, ctx->grammar_str.c_str(), ctx->grammar_root.c_str(),
-                                                 ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
-                                                 ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
-
-    llama_grammar_free_impl(ctx->grammar);
-    ctx->grammar = grammar_new;
+    // Reset in place rather than rebuilding from the GBNF: same result (start
+    // state) but cheaper, and it keeps the grammar's warmed decode/reject caches
+    // — essential when one grammar is reused across many generations.
+    llama_grammar_reset_impl(*ctx->grammar);
 }
 
 static struct llama_sampler * llama_sampler_grammar_clone(const struct llama_sampler * smpl) {

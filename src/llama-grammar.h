@@ -148,6 +148,46 @@ struct llama_grammar {
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
 
+    // Snapshot of the parse stacks immediately after init (the start state).
+    // `llama_grammar_reset_impl` restores this in place — restoring the initial
+    // state without re-parsing the GBNF or rebuilding the grammar, which is what
+    // lets the decode/reject caches below survive a reset and warm up across
+    // many generations that reuse the same grammar. Pointers index into `rules`
+    // (stable for the grammar's lifetime).
+    llama_grammar_stacks     init_stacks;
+
+    // --- per-token UTF-8 decode cache (perf), flat layout ---
+    // On a reject *miss* (a parse state seen for the first time) the apply must
+    // decode the whole vocab to code points. Cache that decode once and reuse it
+    // on every later miss. Flat layout — a single contiguous codepoint arena plus
+    // a compact per-token index — to avoid 262k little std::vectors: ~10 MB and a
+    // couple of allocations instead of ~20 MB and 262k. The arena stores each
+    // token's code points exactly as decode_utf8 produces them, including the
+    // trailing 0 terminator the reject walk relies on. Built lazily on the first
+    // boundary miss; survives reset (it's vocab data), so a reused grammar keeps
+    // it warm. `mutable`: apply takes the grammar by const-ref.
+    struct decode_slot {
+        uint32_t cp_offset   = 0; // start of this token's code points in decode_cp_arena (kind==0)
+        uint32_t partial_val = 0; // trailing partial-utf8 value (usually 0)
+        int8_t   partial_n   = 0; // trailing partial-utf8 n_remain (usually 0)
+        uint8_t  kind        = 0; // 0 = decodable, 1 = eog, 2 = empty/invalid
+    };
+    mutable std::vector<uint32_t>    decode_cp_arena;   // all tokens' code points, concatenated
+    mutable std::vector<decode_slot> decode_slots;      // per token id
+    mutable bool                     decode_cache_built = false;
+
+    // --- per-state valid-token memoization (perf) ---
+    // The set of grammar-valid tokens is a pure function of (rules, stacks) when
+    // at a UTF-8 boundary — and grammars loop through the same stack state
+    // constantly (every char of a string value, every digit, every whitespace
+    // run). reject_candidates is the dominant apply cost (a recursive walk over
+    // the whole vocab); so we compute the valid-token mask once per distinct
+    // stack state and reuse it. A repeated state then costs a cheap mask-apply
+    // instead of a full O(vocab) grammar walk. Keyed by the parse stacks (the
+    // element pointers are stable into `rules`, so std::map's lexicographic
+    // compare is a valid, cheap key). `mutable`: apply takes the grammar const.
+    mutable std::map<llama_grammar_stacks, std::vector<bool>> reject_cache;
+
 };
 
 //
@@ -174,6 +214,13 @@ struct llama_grammar * llama_grammar_init_impl(
 void llama_grammar_free_impl(struct llama_grammar * grammar);
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar);
+
+// Reset the grammar to its start state IN PLACE: restore the initial parse
+// stacks, clear the partial-UTF8 carry and lazy-trigger buffers. Deliberately
+// preserves the per-token decode cache and the per-state reject cache, which are
+// functions of the (unchanged) vocab and grammar structure — so a grammar reused
+// across many generations keeps its caches warm instead of rebuilding them.
+void llama_grammar_reset_impl(struct llama_grammar & grammar);
 
 // TODO: move the API below as member functions of llama_grammar
 void llama_grammar_apply_impl(
